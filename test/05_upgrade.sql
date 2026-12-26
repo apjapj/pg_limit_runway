@@ -19,7 +19,7 @@ CREATE EXTENSION IF NOT EXISTS pgtap;
 DROP EXTENSION IF EXISTS pg_limit_runway;
 CREATE EXTENSION pg_limit_runway VERSION '0.3.0';
 \o
-SELECT plan(14);
+SELECT plan(15);
 
 -- ---------------------------------------------------------------- before the update
 SELECT hasnt_function('limit_runway_command', ARRAY['numeric'],
@@ -41,7 +41,7 @@ GRANT EXECUTE ON FUNCTION limit_runway_findings(numeric, interval) TO lr_up;
 ALTER EXTENSION pg_limit_runway UPDATE;
 
 -- ---------------------------------------------------------------- after the update
-SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'), '0.7.0',
+SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'), '0.7.3',
           'ALTER EXTENSION UPDATE reaches the version the control file declares');
 SELECT ok(has_function_privilege('lr_up', 'limit_runway_findings(numeric,interval)', 'EXECUTE'),
           'the 0.5.2 -> 0.6.0 additive update kept a grant taken before it');
@@ -70,6 +70,10 @@ GRANT EXECUTE ON FUNCTION limit_runway_command(numeric) TO lr_up;
 SELECT ok(has_table_privilege('lr_up', 'limit_runway', 'SELECT')
           AND has_function_privilege('lr_up', 'limit_runway_command(numeric)', 'EXECUTE'),
           'the re-issued grants stick, so the documented remedy works');
+
+SELECT ok(pg_get_functiondef('limit_runway_findings(numeric,interval)'::regprocedure)
+           LIKE '%pg_stat_lock%',
+          'the upgrade installs the PostgreSQL 19 lock-statistics branch in limit_runway_findings()');
 
 SELECT * FROM finish();
 ROLLBACK;

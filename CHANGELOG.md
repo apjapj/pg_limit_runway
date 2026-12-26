@@ -1,3 +1,50 @@
+# pg_limit_runway changelog
+
+## 0.7.3
+
+First PGXN release. It adds one optional PostgreSQL 19 finding and the public-tree cleanup. The
+0.7.2 -> 0.7.3 update path is one `CREATE OR REPLACE FUNCTION`; no row type, view or grant changes.
+
+**PostgreSQL 19 lock statistics.** `limit_runway_findings()` reads `pg_stat_lock` only on 19 or
+later and adds a `locks` / `server` finding with `state = 'fast-path overflow'`, `rank_class = 4` and
+label `observed pressure` when `fastpath_exceeded` is non-zero since `stats_reset`. The detail names
+`max_locks_per_transaction` as the lever and carries `waits` and `wait_time` as context.
+`limit_runway_text()` renders it; it has no automatic command and does not notify. PostgreSQL 14 to
+18 never read the view and their findings are unchanged.
+
+**Update path.** `pg_limit_runway--0.7.2--0.7.3.sql` replaces the body of `limit_runway_findings()`;
+`CREATE OR REPLACE` keeps the existing grants. The release script is `pg_limit_runway--0.7.3.sql`.
+Existing 0.7.2 installations update without a row type or grant change.
+
+**Public tree.** The tree no longer names the private runner host, the private harness, the private
+image pipeline, or the internal topology repository. CI runner labels and image locations come from
+repository variables. PostgreSQL 19.0 replaces the 19rc1 pre-release in the CI and local matrices,
+and the release route builds and checks a PGXN archive without publishing it. The archive keeps the
+executable bit on scripts, and the route accepts a release tag that already exists on the internal
+remote when it points at the commit being released.
+
+**Documentation.** INSTALL.md documents the alerter grants for `limit_runway_notify()` and
+`limit_runway_notify_resolved()` (the two senders, `limit_runway_findings()`,
+`limit_runway_urgency()` and the `limit_runway_alert` privileges), the `limit_runway_command_row()` and
+`limit_runway_urgency()` grants a monitoring role needs to call `limit_runway_command()`, and the
+`SELECT` a prune-only role needs beside `DELETE` on the history. The security and conduct files use
+project-domain contact addresses.
+
+**Tests.** `test/07_lock_stats.sql` forces a 200-relation fast-path overflow on 19 and proves the
+finding, the no-command contract and the reset; on 14 to 18 it proves no lock row.
+`test/05_upgrade.sql` checks that the 0.7.2 to 0.7.3 update installs the new function body.
+
+## 0.7.2 (2026-10-28)
+
+The release and tag now agree. 0.7.1 was tagged while the control file still said `0.7.0`, so
+`CREATE EXTENSION` from that tag installed 0.7.0. The new tag is 0.7.2, the control says 0.7.2, and
+the release and update scripts carry the new version.
+
+**No SQL over 0.7.0.** Every database object is byte-identical to 0.7.0. The release script is
+`pg_limit_runway--0.7.2.sql`; the empty update paths are 0.7.0 to 0.7.2 and 0.7.1 to 0.7.2. The
+script route and its marker move to 0.7.2. Existing 0.7.0 or 0.7.1 installations update without a
+row type or grant change.
+
 ## 0.7.0 (2026-10-21)
 
 `limit_runway_rate(kind, object)` exposes the projection's two slopes: samples, epoch, segment start,

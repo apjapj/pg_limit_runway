@@ -39,10 +39,14 @@ will do to the server, because "the least destructive" is not "free".
 | `partition` | **open, see below** | |
 | `replication slot` | `SELECT pg_drop_replication_slot('<slot>')` | the consumer must be rebuilt from a fresh base backup; the slot is already invalidated or about to be |
 | `connections` | `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE backend_type = 'client backend' AND state = 'idle' AND pid <> pg_backend_pid()` | frees idle client connections only; superusers are exempt from the limit, and busy sessions are left alone |
+| `locks` (PostgreSQL 19+) | no command | an observation that fast-path slots overflowed since `stats_reset`; `max_locks_per_transaction` is the lever, but choosing its value and restarting is a DBA decision, so there is no single runnable statement |
 | `password` | `ALTER ROLE <role> VALID UNTIL '<now + 1 year>'` | a new expiry date, never a password; a role whose logins do not use a password is unaffected |
 
 A finding whose state is `not established` has no command and is not returned: a gap is not something
-to act on. That is the same decision `docs/command.md` records for alerting, applied to acting.
+to act on. The PostgreSQL 19 `locks` observation (`state = 'fast-path overflow'`) also has no automatic
+command and is not returned by `limit_runway_command()`: it is pressure evidence, not a limit with one
+least destructive statement. The rest follows the same decision `docs/command.md` records for alerting,
+applied to acting.
 
 One value the finding cannot supply is the new password expiry, and rule 1 will not let the command
 leave it to the operator to fill in. The command sets it one year ahead of `now()`, a concrete runnable

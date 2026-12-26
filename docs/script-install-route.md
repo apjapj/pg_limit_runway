@@ -80,7 +80,7 @@ version `scripts/sql/migrate.sql` starts from. It is dropped by `scripts/sql/uni
 - A migration that drops and recreates a function loses grants, exactly as the extension update
   path does. The script prints the re-grant statements and refuses to run silently past them.
 
-## Tests per major, 14 to 19rc1
+## Tests per major, 14 to 19.0
 
 For each major:
 

@@ -160,15 +160,15 @@ SELECT is((SELECT count(*)::int FROM limit_runway_command(0) c
           0, 'no not-established finding is returned: a gap is not something to act on');
 SELECT is((SELECT count(*)::int FROM limit_runway_command(0)),
           (SELECT count(*)::int FROM limit_runway_findings(0)
-            WHERE state <> 'not established' AND NOT (kind = 'partition' AND from_date IS NULL)),
+            WHERE state <> 'not established' AND kind <> 'locks' AND NOT (kind = 'partition' AND from_date IS NULL)),
           'the command list is exactly the findings that need action, so the two cannot drift');
 SELECT is((SELECT count(*)::int FROM limit_runway_command(0.5)),
           (SELECT count(*)::int FROM limit_runway_findings(0.5)
-            WHERE state <> 'not established' AND NOT (kind = 'partition' AND from_date IS NULL)),
+            WHERE state <> 'not established' AND kind <> 'locks' AND NOT (kind = 'partition' AND from_date IS NULL)),
           'the same holds at the 0.5 default, which is not the same set as min_used 0');
 SELECT is((SELECT array_agg(object)::text FROM limit_runway_command(0)),
           (SELECT array_agg(object)::text FROM (SELECT object FROM limit_runway_findings(0)
-              WHERE state <> 'not established' AND NOT (kind = 'partition' AND from_date IS NULL)
+              WHERE state <> 'not established' AND kind <> 'locks' AND NOT (kind = 'partition' AND from_date IS NULL)
               ORDER BY rank_class, until_date NULLS LAST, used_fraction DESC NULLS LAST, object) f),
           'the command list carries the findings order, not an arbitrary one');
 SELECT is((SELECT note FROM limit_runway_command(0) WHERE object = 'lr_c.events'),

@@ -21,7 +21,10 @@ the scenario evidence; `scenarios/check-evidence.sh` checks them.
    password that expires in 3 days sorts before a sequence projected to run out in 30.
 3. **No rate yet**: one sample only. Ordered by the share of the limit already used, and marked, because
    "close" without a rate is not a date.
-4. **Peaks** (connections): ordered by peak use as a share of the limit, after anything with a date.
+4. **Peaks or observed pressure** (connections, and on PostgreSQL 19 and later the lock fast-path
+   overflow count): ordered by peak use as a share of the limit, after anything with a date. The
+   lock observation has no share, so it sorts after the connection peaks and before the not-established
+   rows; its state is `fast-path overflow` and its label is `observed pressure`.
 5. **Not established** last, but listed: a limit the tool could not read is a gap, not an absence.
 
 The worked case is **s11**: an int2 identity with [6](../scenarios/evidence/s11_two_limits.pg18.txt) of

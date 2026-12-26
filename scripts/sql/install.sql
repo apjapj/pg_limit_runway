@@ -21,10 +21,13 @@ CREATE TABLE public.limit_runway_script_install (
     route          text NOT NULL DEFAULT 'script',
     previous_version text
 );
-/* pg_limit_runway--0.7.0.sql
+/* pg_limit_runway--0.7.3.sql
  *
- * 0.7.0 adds limit_runway_rate(kind, object): the 7-day and 24-hour slopes, their disagreement and
- * the date the finding uses. Additive; no row type changes.
+ * 0.7.3 adds the optional PostgreSQL 19 lock fast-path overflow finding to limit_runway_findings():
+ * on 19 or later it reads pg_stat_lock and reports a locks / server row when fastpath_exceeded is
+ * non-zero since stats_reset. PostgreSQL 14 to 18 never read the view. No row type, view or grant
+ * changes over 0.7.2.
+ *
  *
  * 0.6.0 lists the integer keys that have no sequence to watch. A primary-key or unique-index column
  * with no owned sequence and no nextval() default cannot be sampled cheaply, and 0.5.2 skipped it in
@@ -465,6 +468,10 @@ DECLARE
   reserved   int;
   nfiles     bigint;
   hasrows    boolean;
+  lock_fp    numeric;
+  lock_waits numeric;
+  lock_wait_ms numeric;
+  lock_reset timestamptz;
   unread     text[] := '{}';
   noseq      text[] := '{}';
   -- 0.2: rates, where the caller can read the samples. Without SELECT on the history every rate is
@@ -914,6 +921,42 @@ BEGIN
       "then" := ARRAY['superusers are exempt from this limit'];
       rank_label := lbl[rank_class]; RETURN NEXT;
     END LOOP;
+  END IF;
+
+  -- ---------------------------------------------------------------- lock fast-path overflow (PostgreSQL 19+)
+  -- PostgreSQL 19 keeps cluster-wide cumulative lock counters in pg_stat_lock. Read them only when
+  -- the server is 19 or later and the view exists; PostgreSQL 14 to 18 never read the view and their
+  -- findings are unchanged. A non-zero fastpath_exceeded since stats_reset means relation locks
+  -- overflowed the per-backend fast-path slots into the shared lock table, so max_locks_per_transaction
+  -- is the lever. waits and wait_time are carried as context, not as the trigger.
+  IF current_setting('server_version_num')::int >= 190000
+     AND to_regclass('pg_catalog.pg_stat_lock') IS NOT NULL THEN
+    BEGIN
+      EXECUTE 'SELECT coalesce(sum(fastpath_exceeded), 0)::numeric,
+                      coalesce(sum(waits), 0)::numeric,
+                      coalesce(sum(wait_time), 0)::numeric,
+                      max(stats_reset)
+                 FROM pg_catalog.pg_stat_lock'
+         INTO lock_fp, lock_waits, lock_wait_ms, lock_reset;
+      IF lock_fp > 0 THEN
+        kind := 'locks'; object := 'server'; rank_class := 4; rank_label := 'observed pressure';
+        current_value := lock_fp; limit_value := NULL; used_fraction := NULL;
+        until_date := NULL; from_date := NULL; state := 'fast-path overflow';
+        detail := format('%s lock acquisition(s) since stats_reset %s could not use a per-backend fast-path slot (%s wait(s) longer than deadlock_timeout, total wait_time %s ms); max_locks_per_transaction (currently %s) is the lever: raise it to give the overflow locks room in the shared lock table',
+                         lock_fp, coalesce(lock_reset::text, 'unknown'), lock_waits,
+                         round(lock_wait_ms::numeric, 1), current_setting('max_locks_per_transaction'));
+        "then" := ARRAY['fast-path slots are per backend; max_locks_per_transaction sizes them and the shared lock table, and changing it needs a restart'];
+        unknowns := '{}';
+        RETURN NEXT;
+      END IF;
+    EXCEPTION WHEN insufficient_privilege THEN
+      kind := 'locks'; object := 'server'; rank_class := 5; rank_label := lbl[rank_class];
+      current_value := NULL; limit_value := NULL; used_fraction := NULL;
+      until_date := NULL; from_date := NULL; state := 'not established';
+      detail := 'lock statistics are not established: this role cannot read pg_stat_lock';
+      "then" := '{}'; unknowns := ARRAY[detail];
+      RETURN NEXT;
+    END;
   END IF;
 
   -- ---------------------------------------------------------------- passwords
@@ -1494,6 +1537,7 @@ AS $$
    -- no width, so it returns no row rather than a placeholder (docs/act.md, rule 1).
    WHERE CASE p_kind
            WHEN 'partition' THEN p_from_date IS NOT NULL AND p_until_date IS NOT NULL
+           WHEN 'locks' THEN false
            ELSE true
          END
 $$;
@@ -1546,5 +1590,5 @@ COMMENT ON FUNCTION public.limit_runway_command(numeric) IS
 REVOKE EXECUTE ON FUNCTION public.limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.limit_runway_command(numeric) FROM PUBLIC;
 
-INSERT INTO public.limit_runway_script_install (version) VALUES ('0.7.0');
+INSERT INTO public.limit_runway_script_install (version) VALUES ('0.7.3');
 COMMIT;

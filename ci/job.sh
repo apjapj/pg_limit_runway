@@ -6,7 +6,7 @@
 # ids or timestamps and have been byte-identical across runs on two versions.
 set -uo pipefail
 v=${1:?usage: ci/job.sh <postgres major version> [apt major]}
-apt=${2:-${v%%beta*}}; apt=${apt%%rc*}; major=$apt
+apt=${2:-$v}; apt=${apt%%[a-z]*}; apt=${apt%%.*}; major=$apt
 cd "$(dirname "$0")/.."
 
 # Preflight. This job needs two things from Docker before it can do anything at all: the CLI on

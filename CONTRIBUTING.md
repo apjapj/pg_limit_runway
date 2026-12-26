@@ -49,8 +49,8 @@ change that breaks one will go red rather than pass quietly.
 ## Tests
 
 `test/01_limit_runway.sql` is `plan(44)`, `test/02_history.sql` is `plan(33)`, `test/03_notify.sql` is
-`plan(26)`, `test/04_command.sql` is `plan(43)`, `test/05_upgrade.sql` is `plan(14)` and
-`test/06_rate.sql` is `plan(10)`. The plans must
+`plan(26)`, `test/04_command.sql` is `plan(43)`, `test/05_upgrade.sql` is `plan(15)`,
+`test/06_rate.sql` is `plan(10)` and `test/07_lock_stats.sql` is `plan(8)`. The plans must
 match the assertion counts, and `scripts/lint-docs.sh` checks each number above against its file and
 fails if a test file is not listed here, so update this list when a plan changes.
 
@@ -139,7 +139,9 @@ reverse of the fix as `<id>.patch` with its `.meta` beside it; `defects/README.m
    tag is cut. It also fails if the README header does not mention the current version.
 5. `make lint`, `make prove` on every version the matrix declares (14 to 19), and the
    scenario suite green on each.
-6. Tag it, one name at a time, never with `--tags`. A released tag is never edited,
+6. Run `./scripts/release.sh` (dry run), then `./scripts/release.sh --prepare` and inspect the
+   archive. Follow [docs/release.md](docs/release.md); the script never tags, pushes or uploads.
+7. Tag it, one name at a time, never with `--tags`. A released tag is never edited,
    never amended and never moved.
 
 If a release changes no SQL and exists only so the tag matches the tree, say so
@@ -181,7 +183,7 @@ it, and a reader's eye catches it before anything else.
 
 ### Versions in prose
 
-CI runs every PostgreSQL version the matrix declares: 14, 15, 16, 17, 18 and 19rc1, all of
+CI runs every PostgreSQL version the matrix declares: 14, 15, 16, 17, 18 and 19.0, all of
 them, with no hole. Two kinds of sentence name versions, and they are not the same claim:
 
 - A document that states **current coverage** names the matrix range, `14 to 19`.

@@ -6,11 +6,40 @@
 **What will break next.** Every hard limit in the database, and the date each one is reached.
 
 Part of [pg_incident_watch](https://github.com/apjapj/pg_incident_watch). Pure SQL, `CREATE EXTENSION pg_limit_runway`, no
-restart, no `shared_preload_libraries`. Status: **0.7.0**, with history, projected
-dates, alerting and the statements to act on them, tested on PostgreSQL 14 to 19, where 19 is the
-current pre-release (`19rc1`). Install and grants:
-[INSTALL.md](INSTALL.md). What changed in each release: [CHANGELOG.md](CHANGELOG.md). Changing it or
-releasing it: [CONTRIBUTING.md](CONTRIBUTING.md).
+restart, no `shared_preload_libraries`. Status: **0.7.3**, with history, projected
+dates, alerting and the statements to act on them, tested on PostgreSQL 14 to 19, where 19.0 is the
+newest PostgreSQL major (`19.0`). On PostgreSQL 19 and later an optional lock fast-path overflow
+finding reads `pg_stat_lock`; PostgreSQL 14 to 18 are unchanged and never read that view. Install and
+grants: [INSTALL.md](INSTALL.md). What changed in each release: [CHANGELOG.md](CHANGELOG.md).
+Changing it or releasing it: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Replication CI
+
+The `replication` workflow runs the physical-async (P1) topology on PostgreSQL 14, 15, 16, 17, 18
+and 19.0. The standby probe reads the replicated catalog findings: an `int4` sequence, an `int4`
+foreign key to a widened parent, and a time partition. It also proves that `limit_runway_sample()`
+refuses on a standby, and that a physical replication slot created on the primary is absent from
+the standby's slot view and findings.
+
+Some results are only valid on the primary. Sequence positions and rates, sample history and every
+projected date, XID and MultiXact consumption rates, replication-slot state, and connection headroom
+all depend on values that only advance on the primary. The standby can read catalog findings such as
+column types, foreign-key shapes and partition bounds, but it cannot stand in for the primary for
+those primary-only figures.
+
+`REPLICATION_FORGE_URL`, `REPLICATION_TOPOLOGY_REPO`, `REPLICATION_TOPOLOGY_PATH`,
+`REPLICATION_TOPOLOGY_REF` and `REPLICATION_DEFINITION_SHA256` are repository variables, and
+`REPLICATION_READ_TOKEN` is a repository secret; none is printed. If any is absent, the job reports
+`not measured` with the missing name rather than passing.
+
+## PostgreSQL 13 and older
+
+PostgreSQL 13 and older are not supported. On PostgreSQL 13.23 (2026-10-29), `CREATE EXTENSION
+pg_limit_runway` fails with:
+
+```text
+PostgreSQL 13 and older: needs PostgreSQL 14 or later; this is 13.x
+```
 
 ## Install
 
@@ -63,6 +92,7 @@ limit and reports when each will be reached, soonest first.
 | **Time-range partitions** | Inserts beyond the last partition fail, or land in DEFAULT | `pg_partitioned_table`, `pg_inherits`, `pg_get_expr(relpartbound, ...)` |
 | **Replication slots near invalidation** | The slot is invalidated and its consumer must be rebuilt | `pg_replication_slots.wal_status`, `safe_wal_size`, `max_slot_wal_keep_size` |
 | **Connection headroom** | New connections are refused | `max_connections`, `superuser_reserved_connections`, `reserved_connections` (PG 16+), per-role `rolconnlimit`, per-database `datconnlimit`, `pg_stat_activity` |
+| **Lock-table fast-path overflow (PostgreSQL 19+)** | Relation locks that do not fit the per-backend fast-path slots spill into the shared lock table, where many locks can exhaust it | `pg_stat_lock.fastpath_exceeded`, `waits`, `wait_time` and `max_locks_per_transaction`; the view exists only on 19 and later, so 14 to 18 produce no lock finding |
 | **Role passwords about to expire** | Logins fail | `pg_roles.rolvaliduntil` |
 
 ### What it does not watch
@@ -82,6 +112,8 @@ established" row that names what was hidden.
   (see [INSTALL.md](INSTALL.md)).
 - **A fan-out across databases.** Sequences and partitions are per database; install the extension
   in each database you want covered.
+- **Lock-table pressure before PostgreSQL 19.** `pg_stat_lock` does not exist before 19; on 14 to 18
+  no lock-wait or fast-path counter is read and the rest of the findings are unchanged.
 
 ### What a finding looks like
 
@@ -221,7 +253,7 @@ building it changed is in the changelog for each release.
 superuser-only by default; list exactly which are needed and what is reported without them.
 
 `INSTALL.md` is written. The matrix runs **14 to 19** on every push, with the evidence for each
-version committed; 19 is the current pre-release (`19rc1`) and uses the `include` form and a
+version committed; 19.0 is the newest PostgreSQL major and uses the `include` form and a
 separate apt major, as pg_lock_tree's workflow does it. This sentence states the range deliberately, so that
 `scripts/check-pg-matrix-claims.sh` has something to check and a later edit to the workflow cannot
 leave the documentation claiming a range nobody runs.

@@ -1,7 +1,7 @@
 # .forgejo/workflows/ci.yml: the Forgejo half of CI. GitHub runs .github/workflows/ci.yml; both are
 # expected green before a release, and they cover the same ground except for the PostgreSQL versions:
-# GitHub runs the whole 14 to 18 matrix, and this copy runs every version the instance has a runner
-# image for, currently 14 and 18, because the pg-runner images are per-major and only those two are
+# GitHub runs the whole 14 to 19 matrix, and this copy runs every version the instance has a runner
+# image for, currently 14 and 18, because the runner images are per-major and only those two are
 # built. They are separate files because they cannot be the same file: the two platforms have
 # different runners and no shared runner label.
 #
@@ -13,7 +13,7 @@
 # `lint`, which needs no server, passed. Five runs, five failures, unnoticed, because this repository
 # also had no scripts/check-ci.sh, so nothing ever read the Forgejo result.
 #
-# WHY babar-pg AND NOT A services: CONTAINER. The tempting fix is to copy pg_lock_tree's main
+# WHY A HOST-RUNNER POSTGRES AND NOT A services: CONTAINER. The tempting fix is to copy the sibling
 # workflow, which takes PostgreSQL as a `services:` container and loads the release SQL directly.
 # That does not work here. scenarios/lib.sh:69 runs `CREATE EXTENSION IF NOT EXISTS`, and
 # scenarios/install-extension.sh puts the .control and .sql files into the server's filesystem with
@@ -21,19 +21,19 @@
 # without a Docker socket, which the job container does not have. The extension has to be installed
 # into the server that runs the tests, so the server has to be inside the job.
 #
-# The babar-pg labels run apjapj/pg-runner, which bakes a full PostgreSQL stack plus pgTAP,
+# The PostgreSQL runner labels select an image that bakes a full PostgreSQL stack plus pgTAP,
 # postgresql-server-dev and make, and ships a `pg-start` helper. `make install` writes into that
 # server's own filesystem, CREATE EXTENSION finds it, and no Docker is involved at any point.
 #
-#   babar-pg     PostgreSQL 18   (pg-runner:18-YYYYMMDD)
-#   babar-pg14   PostgreSQL 14   (pg-runner:14-YYYYMMDD)
+#   PG_RUNNER_LABEL       PostgreSQL 18
+#   PG_RUNNER_LABEL_PG14  PostgreSQL 14
 #
-# The runner labels above are registered on the author's self-hosted Forgejo runner, and they are
-# load-bearing: `runs-on:` must match the label the runner advertises, so renaming one here without
-# renaming it on the runner turns every scenario job red with "no runner matching the labels". They
-# are kept deliberately in this file (this is the Forgejo copy; the GitHub copy runs on ubuntu-latest
-# and never reads them). Do not "tidy" a label out on the assumption it is a leftover host name: it
-# is the only thing that selects the runner.
+# The runner label variables above must be set to the labels the self-hosted runner advertises,
+# and they are load-bearing: `runs-on:` must match the label the runner advertises, so renaming one
+# in the repository variables without renaming it on the runner turns every scenario job red with
+# "no runner matching the labels". They are kept as variables in this file (this is the Forgejo
+# copy; the GitHub copy runs on ubuntu-latest and never reads them). Do not replace a variable with
+# a literal on the assumption it is a leftover host name: it is the only thing that selects the runner.
 #
 # Two jobs rather than a matrix, because the two versions need DIFFERENT RUNNER LABELS and a matrix
 # would have to interpolate `runs-on: ${{ matrix.pool }}`. That is not exercised anywhere else on
@@ -65,7 +65,7 @@ permissions:
 
 jobs:
   lint:
-    # The `docker` label, not babar-pg: this job needs no PostgreSQL at all. check-evidence.sh reads
+    # The `docker` label, not the PostgreSQL pool: this job needs no PostgreSQL at all. check-evidence.sh reads
     # the committed evidence and the figures the docs cite, and `bash -n` parses every script.
     runs-on: docker
     steps:
@@ -76,7 +76,7 @@ jobs:
           # duplicate key silently and keeps the last one. That is how a duplicated env block shipped
           # once and the workflow dispatched no jobs at all while every check said it was fine.
           #
-          # This is the one job here that reaches the network, and that is a real cost: pg_lock_tree's
+          # This is the one job here that reaches the network, and that is a real cost: the sibling's
           # lint job is deliberately apt-free so a gate does not depend on the Debian mirror at job
           # time. It is paid here anyway because the alternative is a check that cannot run, and a
           # check that cannot run is the failure this whole script exists to prevent. If the mirror
@@ -91,7 +91,7 @@ jobs:
 
   scenarios-14:
     name: scenarios (14)
-    runs-on: babar-pg14
+    runs-on: ${{ vars.PG_RUNNER_LABEL_PG14 }}
     env:
       PGUSER: postgres
       PGDATABASE: postgres
@@ -118,7 +118,7 @@ jobs:
           set -euo pipefail
           # s9 asserts that a role whose password has expired is REFUSED a password login. Under
           # trust auth no password is ever checked, so the login succeeds and the assertion fails.
-          # The pg-runner image trusts loopback on purpose, because pg_lock_tree's jobs connect with
+          # The PostgreSQL runner image trusts loopback on purpose, because the sibling jobs connect with
           # no password and a Docker config holds one credential per registry, so the image cannot
           # be given a password without breaking them.
           #
@@ -164,7 +164,7 @@ jobs:
 
   scenarios-18:
     name: scenarios (18)
-    runs-on: babar-pg
+    runs-on: ${{ vars.PG_RUNNER_LABEL }}
     env:
       PGUSER: postgres
       PGDATABASE: postgres
@@ -222,7 +222,7 @@ jobs:
   # so check-defects.sh runs --local: the extension is installed here by make install and swapped in
   # place. scripts/check-ci-parity.sh holds the two jobs to the same command.
   defects:
-    runs-on: babar-pg
+    runs-on: ${{ vars.PG_RUNNER_LABEL }}
     env:
       PGUSER: postgres
       PGDATABASE: postgres
