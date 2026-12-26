@@ -6,7 +6,7 @@
 
 | | |
 |---|---|
-| PostgreSQL | **14 or later.** On 13 and earlier `CREATE EXTENSION` refuses, and says why. 14 reaches upstream end of life on 2026-11-12 and stays supported until PostgreSQL 19 is stable. Tested on 14 to 19, where 19 is the current pre-release (`19rc1`). Newer features degrade per feature: `reserved_connections` exists on 16 and later, and on 14 and 15 the connection limit counts `superuser_reserved_connections` alone and says so. |
+| PostgreSQL | **14 or later.** On 13 and earlier `CREATE EXTENSION` refuses, and says why. 14 reaches upstream end of life on 2026-11-12 and stays supported until PostgreSQL 19 is stable. Tested on 14 to 19, where 19.0 is the newest PostgreSQL major. Newer features degrade per feature: `reserved_connections` exists on 16 and later, and on 14 and 15 the connection limit counts `superuser_reserved_connections` alone and says so. |
 | Preloaded libraries | None. Pure SQL, no restart. |
 | Privileges to install | A superuser, for `CREATE EXTENSION`. |
 
@@ -33,6 +33,11 @@ SELECT * FROM limit_runway_text();
 
 Sequences, foreign keys and partitions are read in the database it is installed in; transaction ids,
 slots, connections and passwords are cluster-wide and appear in every database it is installed in.
+
+On PostgreSQL 19 and later `limit_runway_findings()` also reads `pg_catalog.pg_stat_lock` for the
+optional lock fast-path overflow row. That view is readable by any role, so no extra grant is needed;
+it is consulted only when the server is 19 or later and the view exists. PostgreSQL 14 to 18 never read
+it and produce no lock row, so their findings are unchanged.
 
 From 0.1: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.2';`. It adds the history and replaces
 `limit_runway_findings()` in place, so the grants below survive it.
@@ -69,9 +74,11 @@ From 0.5.2: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.6.0';`. It adds
 sequence, instead of skipping them. One `CREATE FUNCTION`; no existing object or grant changes. The
 function is closed to `PUBLIC`; grant `EXECUTE` to the role that should see the list.
 
-From 0.6.0: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.7.0';`. It adds
-`limit_runway_rate()`, which exposes the 7-day and 24-hour slopes, their disagreement and the date
-the finding uses. One `CREATE FUNCTION`; no existing row type or grant changes.
+From 0.6.0: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.7.3';`. The chain reaches 0.7.2 and then
+the 0.7.3 path, which replaces the body of `limit_runway_findings()` to add the optional PostgreSQL 19
+lock fast-path overflow finding; no row type or grant changes.
+From 0.7.0 or 0.7.1: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.7.2';` reaches the 0.7.2 release,
+then `ALTER EXTENSION pg_limit_runway UPDATE TO '0.7.3';` uses the direct path.
 
 ## Sampling, for dates (0.2)
 
@@ -99,6 +106,14 @@ names the grant. A sequence the role cannot read is not recorded at all and is c
 established in what it returns, so a series is never pulled down by a role that saw less. A reader
 needs `SELECT` on the history to see rates; without it the view says rates are not established.
 
+A role that only prunes needs `SELECT` as well as `DELETE` on `limit_runway_history`, because the
+prune's `WHERE sampled_at < ...` reads that column. The sampler above already has `SELECT`:
+
+```sql
+GRANT SELECT, DELETE ON limit_runway_history TO prune_role;
+GRANT EXECUTE ON FUNCTION limit_runway_prune(interval) TO prune_role;
+```
+
 ## Grants for a monitoring role
 
 Nothing is open by default: the view has no grant and the two functions are not executable by PUBLIC,
@@ -109,7 +124,9 @@ GRANT SELECT ON limit_runway TO monitoring;
 GRANT EXECUTE ON FUNCTION limit_runway_findings(numeric, interval),
                           limit_runway_text(numeric, interval) TO monitoring;
 -- to run the statements the Act stage returns (paste them, or SELECT command ... \gexec):
-GRANT EXECUTE ON FUNCTION limit_runway_command(numeric) TO monitoring;
+GRANT EXECUTE ON FUNCTION limit_runway_command(numeric),
+                          limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric),
+                          limit_runway_urgency(integer, timestamptz, numeric, interval) TO monitoring;
 GRANT pg_read_all_stats TO monitoring;       -- connection counts (pg_monitor includes it)
 GRANT SELECT ON limit_runway_history TO monitoring;   -- rates and projected dates (0.2)
 ```
@@ -128,7 +145,7 @@ What each one is for, and what the role gets without it:
 
 | Grant | Why | Without it |
 |---|---|---|
-| `SELECT ON limit_runway` and `EXECUTE` on the readers (and `EXECUTE` on `limit_runway_command()` to run the statements) | PostgreSQL checks a function called inside a view against the role *using* the view, so `SELECT` alone still fails on `limit_runway_findings()` | refused: `permission denied` |
+| `SELECT ON limit_runway` and `EXECUTE` on the readers, the Act command and its two callees (`limit_runway_command_row()` and `limit_runway_urgency()`) | PostgreSQL checks every function called with the caller's rights against the role using it, so `SELECT` alone still fails on `limit_runway_findings()`, and `limit_runway_command()` fails without `limit_runway_command_row()` and `limit_runway_urgency()` | refused: `permission denied` |
 | `pg_read_all_stats` | to see which sessions are client connections, and whose. Measured on 14 and 18: without it a role sees other sessions with their type, user and database hidden, and would count 0 connections of N | one row, connections "not established", and no counts |
 | `SELECT ON limit_runway_history` (0.2) | rates and projected dates are fitted to the samples | one row, rates "not established", and 0.1's findings otherwise |
 | `SELECT` on sequences | reading a sequence's position (its `last_value` and `is_called`) needs it | one row naming the sequences it cannot read, "not established" |
@@ -140,8 +157,10 @@ What each one is for, and what the role gets without it:
 with its caller's rights, so a role granted the readers must be able to call them, and an update from
 0.1 must not take that away. They show nothing beyond the caller's own privileges: a sequence it cannot
 read comes back with no figures, and the history is behind its own `SELECT` grant. `limit_runway_command()`
-is closed like the readers, and its internal per-row derivation, `limit_runway_command_row()`, is closed
-too: it is not a helper a caller needs, only the seam the per-kind test uses.
+is closed like the readers, and its internal per-row derivation, `limit_runway_command_row()`, and
+the urgency ladder, `limit_runway_urgency()`, are closed too. They run with the caller's rights when
+`limit_runway_command()` calls them, so the monitoring grant above includes `EXECUTE` on both; the
+first is the seam the per-kind test uses and is not meant to be called directly.
 
 **Why not SECURITY DEFINER.** The functions only read. As definer they would show every sequence and
 every session to any role granted EXECUTE, bypassing the privileges above, and the notes telling a role
@@ -154,6 +173,43 @@ connections "not established" and no counts.
 
 Nothing else is needed. `pg_class`, `pg_sequence`, `pg_partitioned_table`, `pg_database`, `pg_roles` and
 `pg_replication_slots` are readable by any role.
+
+## Grants for an alerter role
+
+An alerter calls `limit_runway_notify()` and `limit_runway_notify_resolved()` and keeps the state in
+`limit_runway_alert`. The minimum for both senders to run is:
+
+```sql
+GRANT EXECUTE ON FUNCTION limit_runway_notify(text, interval, numeric),
+                          limit_runway_notify_resolved(text, interval, numeric),
+                          limit_runway_findings(numeric, interval),
+                          limit_runway_urgency(integer, timestamptz, numeric, interval) TO alerter;
+GRANT SELECT, INSERT, UPDATE, DELETE ON limit_runway_alert TO alerter;
+```
+
+Both senders are closed to `PUBLIC` and run with the caller's rights, like the readers and the
+urgency ladder they call. The table privileges are needed separately: onset inserts a row,
+escalation updates the high-water mark, and a cleared notification reads and deletes it.
+
+To see the same findings as a monitoring role, an alerter also needs the read grants from the
+monitoring section: `pg_read_all_stats` for connection findings, `SELECT` on
+`limit_runway_history` for rates and projected dates, and the sequence/table reads for sequence and
+partition findings. Read grants do not let a sender run without the grants above, and the grants
+above do not reveal a limit the role cannot read.
+
+| Grant | Why | Without it |
+|---|---|---|
+| `EXECUTE` on `limit_runway_notify()` | onset and escalation sender | `permission denied for function limit_runway_notify` |
+| `EXECUTE` on `limit_runway_notify_resolved()` | cleared sender | `permission denied for function limit_runway_notify_resolved` |
+| `EXECUTE` on `limit_runway_findings()` | both senders call the findings reader | `permission denied for function limit_runway_findings` |
+| `EXECUTE` on `limit_runway_urgency()` | both senders call the ladder | `permission denied for function limit_runway_urgency` |
+| `SELECT` on `limit_runway_alert` | read the previous urgency and subjects | `permission denied for table limit_runway_alert` |
+| `INSERT` on `limit_runway_alert` | store an onset | `permission denied for table limit_runway_alert` |
+| `UPDATE` on `limit_runway_alert` | update the high-water mark on escalation | onset succeeds; escalation fails with `permission denied for table limit_runway_alert` |
+| `DELETE` on `limit_runway_alert` | forget a cleared subject | onset succeeds; cleared fails with `permission denied for table limit_runway_alert` |
+| `pg_read_all_stats` | connection findings (optional read grant) | connections are `not established`, not counted low |
+| `SELECT` on `limit_runway_history` | rates and projected dates (optional read grant) | rates and dates are `not established`; date-based alerts cannot fire |
+| `SELECT` on sequences and tables, and `USAGE` on their schema | sequence and partition findings (optional read grants) | those findings are `not established` |
 
 ## What it reads, and what it never does
 

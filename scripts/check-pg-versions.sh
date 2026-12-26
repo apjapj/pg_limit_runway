@@ -23,7 +23,7 @@
 # for the versions it can see and not for the ones it cannot. Contiguity proves there is no hole
 # inside the range, not that the range starts at the supported floor: that is what
 # check-pg-matrix-claims.sh reads, from the range the documents state. And a prerelease such as
-# "19rc1" is folded to its major, 19, so it counts as the 19 line and would then require committed
+# "19.0" is folded to its major, 19, so it counts as the 19 line and would then require committed
 # 19 evidence before this passes.
 set -eu
 
@@ -37,7 +37,7 @@ gh=".github/workflows/ci.yml"
 
 # The versions the matrix declares. Same pattern as scripts/check-pg-matrix-claims.sh, so the two
 # cannot disagree about what the matrix is.
-versions=$(grep -oE '"1[0-9](beta[0-9]+)?"' "$gh" | tr -d '"' | sed 's/beta.*//' | sort -n -u)
+versions=$(grep -oE '"1[0-9](\.[0-9]+)?(beta[0-9]+|rc[0-9]+)?"' "$gh" | tr -d '"' | sed -e 's/\..*//' -e 's/beta.*//' -e 's/rc.*//' | sort -n -u)
 [ -n "$versions" ] || die "no PostgreSQL versions found in $gh; the pattern has stopped matching, which is a failure of this check"
 
 lo=$(printf '%s\n' "$versions" | head -1)

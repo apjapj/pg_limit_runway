@@ -119,6 +119,12 @@ The rest need their own definition of materially worse or they never escalate:
   by the view, which is where a gap belongs, and `limit_runway_notify()` says nothing about it. This is
   the same decision `ranking.md` already made for ordering, applied to alerting.
 
+The PostgreSQL 19 lock fast-path overflow observation (`kind = 'locks'`, `state = 'fast-path overflow'`)
+is listed with `rank_class = 4` and label `observed pressure`, but has neither a date nor a used share:
+its urgency is 0, so it does not notify, and it has no automatic command. It is visible in
+`limit_runway_findings()` and `limit_runway_text()`, where `max_locks_per_transaction` is named as the
+lever.
+
 ## The payload
 
 The five required keys, plus this tool's own, all additive per the contract's rule 1:
@@ -155,6 +161,7 @@ is stable by construction and a listener can rebuild it from the payload's other
 | `partition` | `partition <schema>.<table>` | `partition public.events` |
 | `replication slot` | `replication slot <slot_name>` | `replication slot standby_a` |
 | `connections` | `connections <object>` | `connections server` |
+| `locks` (PostgreSQL 19+) | `locks server` | `locks server` |
 | `password` | `password role <rolname>` | `password role reporting` |
 
 The identity a sequence carries is the **column** that fills it, not the sequence's own name: that is

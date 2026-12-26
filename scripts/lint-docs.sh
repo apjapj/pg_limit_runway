@@ -316,6 +316,28 @@ else
     ok "no test/ directory or CONTRIBUTING.md, so there is no test list to check"
 fi
 
+step "every document stays above its line floor"
+# A floor at about 80 percent of each document's current size: high enough to catch a lost section,
+# low enough for ordinary editing. A new document with no floor fails until it is given one.
+declare -A FLOOR=(
+  [README.md]=216 [INSTALL.md]=188 [SECURITY.md]=39 [CONTRIBUTING.md]=156
+  [docs/act.md]=112 [docs/command.md]=185 [docs/history.md]=127 [docs/level.md]=18
+  [docs/ranking.md]=40 [docs/rate.md]=133 [docs/release-0.7.2-plan.md]=32
+  [docs/release-0.7.3.md]=33 [docs/release.md]=152 [docs/script-install-route.md]=95
+  [scenarios/README.md]=48
+)
+for f in $DOCS_ALL; do
+  [ -f "$f" ] || continue
+  n=$(wc -l < "$f")
+  if [ -z "${FLOOR[$f]:-}" ]; then
+    bad "$f has no line floor; give it one in scripts/lint-docs.sh"
+  elif [ "$n" -lt "${FLOOR[$f]}" ]; then
+    bad "$f has $n lines, below its floor of ${FLOOR[$f]}: check nothing was cut"
+  else
+    ok "$f has $n lines, at or above its floor of ${FLOOR[$f]}"
+  fi
+done
+
 step "house style"
 # No em-dashes or en-dashes in any document. The house rule, and the one a reader's eye
 # catches before anything else.
