@@ -40,6 +40,9 @@ step "no internal addresses or private repositories"
 step "the generated script route is current"
 ./scripts/generate-script-route.sh >/dev/null
 git diff --exit-code -- scripts/sql
+# The README family section is generated from scripts/family.toml (vendored with the release kit).
+step "the README family section matches the family list"
+python3 ./scripts/family-section.py --check
 step "the PGXN metadata"
 ./scripts/pgxn-meta.py --check >/dev/null
 
