@@ -194,3 +194,22 @@ them, with no hole. Two kinds of sentence name versions, and they are not the sa
 
 Do not widen a past measurement to look current, and do not narrow a coverage claim to
 the ends of the matrix.
+
+## Replication CI
+
+The `replication` workflow runs the physical-async (P1) topology on PostgreSQL 14, 15, 16, 17, 18
+and 19.0. The standby probe reads the replicated catalog findings: an `int4` sequence, an `int4`
+foreign key to a widened parent, and a time partition. It also proves that `limit_runway_sample()`
+refuses on a standby, and that a physical replication slot created on the primary is absent from
+the standby's slot view and findings.
+
+Some results are only valid on the primary. Sequence positions and rates, sample history and every
+projected date, XID and MultiXact consumption rates, replication-slot state, and connection headroom
+all depend on values that only advance on the primary. The standby can read catalog findings such as
+column types, foreign-key shapes and partition bounds, but it cannot stand in for the primary for
+those primary-only figures.
+
+`REPLICATION_FORGE_URL`, `REPLICATION_TOPOLOGY_REPO`, `REPLICATION_TOPOLOGY_PATH`,
+`REPLICATION_TOPOLOGY_REF` and `REPLICATION_DEFINITION_SHA256` are repository variables, and
+`REPLICATION_READ_TOKEN` is a repository secret; none is printed. If any is absent, the job reports
+`not measured` with the missing name rather than passing.
