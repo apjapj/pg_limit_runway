@@ -1,0 +1,129 @@
+# pg_limit_runway
+
+[![CI](https://github.com/apjapj/pg_limit_runway/actions/workflows/ci.yml/badge.svg)](https://github.com/apjapj/pg_limit_runway/actions/workflows/ci.yml)
+[![Licence: PostgreSQL](https://img.shields.io/badge/licence-PostgreSQL-blue.svg)](LICENSE)
+
+**What will break next.** Every hard limit in the database, and the date each one is reached.
+
+Part of [pg_incident_watch](https://github.com/apjapj/pg_incident_watch). Pure SQL, `CREATE EXTENSION pg_limit_runway`, no
+restart, no `shared_preload_libraries`. Status: **0.8.0**, with history, projected
+dates, alerting and the statements to act on them, tested on PostgreSQL 14 to 19, where 19.0 is the
+newest PostgreSQL major (`19.0`). Connection headroom is the peak over the last 7 days once the
+minute sampler runs. On PostgreSQL 18 and later an idle slot gets the date
+`idle_replication_slot_timeout` invalidates it. On PostgreSQL 19 and later an optional lock fast-path
+overflow finding reads `pg_stat_lock`; PostgreSQL 14 to 18 are unchanged and never read that view. Install and
+grants: [INSTALL.md](INSTALL.md). What changed in each release: [CHANGELOG.md](CHANGELOG.md).
+Changing it or releasing it: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## PostgreSQL 13 and older
+
+PostgreSQL 13 and older are not supported. On PostgreSQL 13.23 (2026-10-29), `CREATE EXTENSION
+pg_limit_runway` fails with:
+
+```text
+PostgreSQL 13 and older: needs PostgreSQL 14 or later; this is 13.x
+```
+
+## Quick start
+
+```bash
+pgxn install pg_limit_runway          # from PGXN; or `sudo make install` from a clone or the PGXN zip
+```
+
+```sql
+CREATE EXTENSION pg_limit_runway;
+SELECT * FROM limit_runway_text();     -- every limit, soonest first, as sentences
+SELECT * FROM limit_runway_command();  -- the statement for each finding; returned, never run
+SELECT * FROM limit_runway_sample();   -- schedule this: a projected date needs at least two samples
+```
+
+Grants, scheduling with `pg_cron` and the monitoring role are in [INSTALL.md](INSTALL.md); how a
+rate becomes a date is in [docs/rate.md](docs/rate.md) and [docs/history.md](docs/history.md).
+How the extension was built, step by step, is in [docs/how-it-was-built.md](docs/how-it-was-built.md).
+
+## Install
+
+`CREATE EXTENSION pg_limit_runway` is the default. If the extension files cannot be installed, or
+`CREATE EXTENSION` is not available, use the generated alternative route in
+[`scripts/sql/install.sql`](scripts/sql/install.sql); `scripts/sql/uninstall.sql` and
+`scripts/sql/migrate.sql` sit beside it. It installs into `public`, records its version in
+`limit_runway_script_install`, and is documented in
+[docs/script-install-route.md](docs/script-install-route.md). It is not the default, and the two
+routes must not be mixed in one database.
+
+<!-- BEGIN family section: generated from scripts/family.toml by scripts/family-section.py; edit the list, not this text -->
+## The family
+
+pg_limit_runway is one of a family of small, pure-SQL PostgreSQL extensions. Each one answers one question and installs on its own. Any combination can share a database. The family at the time of this release:
+
+| Extension | Question it answers |
+|---|---|
+| [pg_lock_tree](https://github.com/apjapj/pg_lock_tree) | What is stuck right now? |
+| [pg_bloat_cause](https://github.com/apjapj/pg_bloat_cause) | What is keeping dead rows from being cleaned up? |
+| **pg_limit_runway** (this extension) | Which hard limit will we hit next, and when? |
+| [pg_migration_guard](https://github.com/apjapj/pg_migration_guard) | Will this change lock production? |
+| [pg_config_risk](https://github.com/apjapj/pg_config_risk) | Which setting is putting my data at risk? |
+| [pg_query_regress](https://github.com/apjapj/pg_query_regress) | What got slower since yesterday? |
+| [pg_index_waste](https://github.com/apjapj/pg_index_waste) | Which indexes cost more than they give? |
+| [pg_slow_cause](https://github.com/apjapj/pg_slow_cause) | What in this plan is making the query slow? |
+| [pg_wal_pressure](https://github.com/apjapj/pg_wal_pressure) | Why is WAL piling up? |
+| [pg_lag_cause](https://github.com/apjapj/pg_lag_cause) | Why is the standby behind? |
+
+The current list, the shared alert format and the reference listener are in [pg_incident_watch](https://github.com/apjapj/pg_incident_watch). That repository also has the script that installs the extensions together in one database and runs their tests.
+<!-- END family section -->
+
+## Overview
+
+Some outages arrive on a schedule. A percentage full tells you little; "runs out on 14 March at the
+current rate" tells you when to schedule the fix. pg_limit_runway samples everything with a hard
+limit and reports when each will be reached, soonest first.
+
+### The limits it watches
+
+| Limit | What "runs out" means | Where the evidence is |
+|---|---|---|
+| **`int4` / `int2` sequences and identity columns** | `nextval()` fails, or the value no longer fits the column | `pg_sequence`, the sequence's own `last_value`/`is_called`, `pg_attribute`, `pg_depend` (to tie a sequence to its column). A sequence is tied to a column by `ALTER SEQUENCE ... OWNED BY` and **not** by a column `DEFAULT`: without it there is no dependency, the column's limit is invisible, and the sequence is measured against its own `MAXVALUE`, which reports room the next insert does not have. See [docs/rate.md](docs/rate.md) |
+| **`int4` foreign keys pointing at widened keys** | The parent is `bigint`, the child column is still `int4`, and inserts fail once the parent passes 2^31 | `pg_constraint` (`conkey`, `confkey`) joined to both columns' types. A composite key is read pair by pair, so only a pair whose child column is `int4` and parent column `bigint` is a finding |
+| **Transaction ID wraparound** | The server refuses new XIDs | `age(datfrozenxid)`, `age(relfrozenxid)` per table |
+| **MultiXact wraparound** | The same, for MultiXact IDs, and also MultiXact member space | `mxid_age(datminmxid)`, database level. `relminmxid` is per table and is not read: the limit is the database's, so there is no per-table MultiXact finding |
+| **Time-range partitions** | Inserts beyond the last partition fail, or land in DEFAULT | `pg_partitioned_table`, `pg_inherits`, `pg_get_expr(relpartbound, ...)` |
+| **Replication slots near invalidation** | The slot is invalidated and its consumer must be rebuilt | `pg_replication_slots.wal_status`, `safe_wal_size`, `max_slot_wal_keep_size`; on PostgreSQL 18 and later also `inactive_since` and `idle_replication_slot_timeout`, which give an idle slot a fixed invalidation date |
+| **Connection headroom** | New connections are refused | `max_connections`, `superuser_reserved_connections`, `reserved_connections` (PG 16+), per-role `rolconnlimit`, per-database `datconnlimit`, `pg_stat_activity`; reported as the peak over the last 7 days once `limit_runway_sample_connections()` runs every minute |
+| **Lock-table fast-path overflow (PostgreSQL 19+)** | Relation locks that do not fit the per-backend fast-path slots spill into the shared lock table, where many locks can exhaust it | `pg_stat_lock.fastpath_exceeded`, `waits`, `wait_time` and `max_locks_per_transaction`; the view exists only on 19 and later, so 14 to 18 produce no lock finding |
+| **Role passwords about to expire** | Logins fail | `pg_roles.rolvaliduntil` |
+
+### What it does not watch
+
+Stated here so a gap is not mistaken for a pass. None of these produces a finding. Most produce
+nothing at all; the one exception is the MultiXact member-space figure, which produces a "not
+established" row that names what was hidden.
+
+- **Columns with no sequence** (application-generated keys). There is nothing cheap to sample, and
+  a `max(id)` without a leading index is a table scan. They are listed by
+  `limit_runway_unwatched()`, with the key kind and the reason, rather than silently skipped.
+- **Non-time partition keys.** A partitioned table whose key is not a time range is skipped rather
+  than guessed at.
+- **Disk space.** Not readable from SQL without file access, so it is out of scope.
+- **Per-table MultiXact age.** `relminmxid` is not read; the limit is the database's, and the
+  member-space figure is "not established" without superuser or `EXECUTE` on `pg_ls_dir(text)`
+  (see [INSTALL.md](INSTALL.md)).
+- **A fan-out across databases.** Sequences and partitions are per database; install the extension
+  in each database you want covered.
+- **Lock-table pressure before PostgreSQL 19.** `pg_stat_lock` does not exist before 19; on 14 to 18
+  no lock-wait or fast-path counter is read and the rest of the findings are unchanged.
+
+### What a finding looks like
+
+- **Diagnose**: one row per limit, soonest first: what it is, current value, the limit, the observed
+  rate, and the projected date, with the sentence form ("`orders.id` (int4) runs out on 14 March at
+  the current rate").
+- **Act**: the least destructive statement for each. `ALTER TABLE ... ALTER COLUMN ... TYPE bigint`
+  is the honest fix for a sequence and also a full table rewrite under `ACCESS EXCLUSIVE`, so the
+  command row must say so; `VACUUM (FREEZE)` on the oldest tables for wraparound; `CREATE TABLE ...
+  PARTITION OF` with the next range; `ALTER ROLE ... VALID UNTIL` for a password, with the date and
+  never a password. The exact statement for each kind, and its note, are settled in
+  [docs/act.md](docs/act.md).
+- **Detect**: `NOTIFY` on the `limit_runway` channel when a limit crosses into a configured window
+  (for example "within 30 days"), again when the window halves, and when it clears, in the shared
+  payload format.
+- **Review**: the sampled values, which are also where the rate comes from.

@@ -1,0 +1,38 @@
+--- a/pg_limit_runway--0.8.0.sql
++++ b/pg_limit_runway--0.8.0.sql
+@@ -1692,18 +1692,19 @@
+ AS $$
+   WITH x AS (
+     SELECT @extschema@.limit_runway_urgency(p_rank_class, p_until_date, p_used_fraction,
+-                                            interval '30 days') AS u
++                                            interval '30 days') AS u,
++           string_to_array(p_object, '.') AS parts
+   )
+   SELECT CASE WHEN x.u >= 6 THEN 'act' WHEN x.u >= 4 THEN 'schedule' ELSE 'plan' END AS tier,
+          CASE p_kind
+            WHEN 'sequence' THEN
+-             CASE WHEN coalesce(array_length(pi.parts, 1), 0) >= 3
++             CASE WHEN coalesce(array_length(x.parts, 1), 0) >= 3
+                   THEN format('ALTER TABLE %I.%I ALTER COLUMN %I TYPE bigint;',
+-                              pi.parts[1], pi.parts[2], pi.parts[3])
+-                  ELSE format('ALTER SEQUENCE %I.%I AS bigint;', pi.parts[1], pi.parts[2]) END
++                              x.parts[1], x.parts[2], x.parts[3])
++                  ELSE format('ALTER SEQUENCE %I.%I AS bigint;', x.parts[1], x.parts[2]) END
+            WHEN 'foreign key' THEN
+              format('ALTER TABLE %I.%I ALTER COLUMN %I TYPE bigint;',
+-                    pi.parts[1], pi.parts[2], pi.parts[3])
++                    x.parts[1], x.parts[2], x.parts[3])
+            WHEN 'xid' THEN
+              CASE WHEN p_object LIKE 'database %' THEN 'VACUUM (FREEZE);'
+                   ELSE format('VACUUM (FREEZE) %s;', p_object) END
+@@ -1714,8 +1715,8 @@
+              -- carry the last partition's name. The name is quoted once with the suffix inside the
+              -- quotes, so a mixed-case table gets "Events Tbl_20260301" and not "Events Tbl"_20260301.
+              format('CREATE TABLE %I.%I PARTITION OF %I.%I FOR VALUES FROM (%L) TO (%L);',
+-                    pi.parts[1], pi.parts[2] || '_' || to_char(p_until_date, 'YYYYMMDD'),
+-                    pi.parts[1], pi.parts[2],
++                    x.parts[1], x.parts[2] || '_' || to_char(p_until_date, 'YYYYMMDD'),
++                    x.parts[1], x.parts[2],
+                     p_until_date, p_until_date + (p_until_date - p_from_date))
+            WHEN 'replication slot' THEN format('SELECT pg_drop_replication_slot(%L);', p_object)
+            WHEN 'connections' THEN

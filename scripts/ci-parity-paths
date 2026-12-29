@@ -1,0 +1,7 @@
+# scripts/ci-parity-paths: which workflow files hold the jobs check-ci-parity.sh compares, per
+# platform, and the ones deliberately out of scope.
+github  .github/workflows/ci.yml
+forgejo .forgejo/workflows/ci.yml
+ignore  .github/workflows/secrets.yml
+ignore  .forgejo/workflows/secrets.yml
+ignore  .forgejo/workflows/replication.yml
