@@ -80,6 +80,11 @@ lock fast-path overflow finding; no row type or grant changes.
 From 0.7.0 or 0.7.1: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.7.2';` reaches the 0.7.2 release,
 then `ALTER EXTENSION pg_limit_runway UPDATE TO '0.7.3';` uses the direct path.
 
+From 0.7.3: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.8.0';`. It replaces the body of
+`limit_runway_findings()` (connection peaks, and the idle-slot date on PostgreSQL 18 and later) and
+adds `limit_runway_sample_connections()`. `CREATE OR REPLACE` keeps every existing grant; the new
+sampler is closed to `PUBLIC`, so grant it as in the next section.
+
 ## Sampling, for dates (0.2)
 
 A projected date needs samples. Schedule the sampler hourly, as a role with the grants in the next
@@ -95,6 +100,25 @@ GRANT DELETE ON limit_runway_history TO sampler;
 SELECT cron.schedule('limit_runway_sample', '0 * * * *', 'SELECT * FROM limit_runway_sample()');
 SELECT cron.schedule('limit_runway_prune',  '30 3 * * *', 'SELECT limit_runway_prune()');
 ```
+
+### Connection peaks (0.8.0)
+
+Connection headroom is a peak, and an hourly sample misses a five-minute storm, so connections have
+their own light sampler, meant to run every minute. It reads `pg_stat_activity` and the connection
+limits, nothing else, and writes a row only for a new high in the clock hour, the first sample of the
+hour, or a changed limit. It needs `pg_read_all_stats` (which `pg_monitor` includes); without it, it
+records nothing and returns `not_established = 1`.
+
+```sql
+GRANT EXECUTE ON FUNCTION limit_runway_sample_connections(timestamptz) TO sampler;
+GRANT pg_read_all_stats TO sampler;
+
+SELECT cron.schedule('limit_runway_connections', '* * * * *', 'SELECT * FROM limit_runway_sample_connections()');
+```
+
+The findings then report the highest count over `limit_runway.peak_window`, default `7 days`
+(`SET limit_runway.peak_window = '14 days'` changes it; keep it inside the prune window). Without
+samples, a connection row is the count at the moment it runs, labelled "current, not a peak".
 
 `limit_runway_prune()` keeps 35 days by default: a week for the slope and a month to explain a date.
 Sequences are sampled from 10% used; `SET limit_runway.sample_min_used = 0.05` (or in the role's or
@@ -213,8 +237,8 @@ above do not reveal a limit the role cannot read.
 
 ## What it reads, and what it never does
 
-- **Reading never writes.** Only `limit_runway_sample()` and `limit_runway_prune()` are VOLATILE, and
-  they write only `limit_runway_history`. The readers name fixes (`SELECT setval(...)` for a sequence
+- **Reading never writes.** Only `limit_runway_sample()`, `limit_runway_sample_connections()` and
+  `limit_runway_prune()` are VOLATILE, and they write only `limit_runway_history`. The readers name fixes (`SELECT setval(...)` for a sequence
   behind its data) as text to run by hand, and never run them.
 - **Never waits.** The functions run with `lock_timeout = 1s`; a table or sequence it cannot lock in time becomes
   "not established" rather than a stalled monitor.

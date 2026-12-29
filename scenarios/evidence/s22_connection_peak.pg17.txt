@@ -1,0 +1,27 @@
+
+before the storm: the sampler records the quiet minute
+ sampled: 2
+
+the storm: three sessions for lr_scen_peak
+ the minute's sample: t (something written)
+ the same hour again, nothing higher: 2 row(s) for the role before, 2 after
+
+after the storm
+ rolname | rolconnlimit | in_use_now
+ lr_scen_peak | 4 | 0
+(1 row)
+
+
+what pg_limit_runway says
+ [peak] connections role lr_scen_peak: 3 of 4 connections at the peak over the last 7 days (<date>), 0 in use now. Then: superusers are exempt from this limit.
+
+checks
+ PASS a count now sees nothing: 0 of 4
+ PASS the history holds the peak, 3
+ PASS a repeat sample in the same hour with nothing higher writes no row for the role
+ PASS finding for role lr_scen_peak: peak (class 4), then %superusers are exempt%
+ PASS with a window shorter than the time since the peak, there is no row: 0 of 4 is below min_used
+
+expected finding
+ lr_scen_peak: 3 of 4 at the peak, 0 now: class 4, ranked by the peak's share, not by the count now.
+ Without connection samples the row is the count now, 'current, not a peak', as before 0.8.0.

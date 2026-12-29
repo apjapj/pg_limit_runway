@@ -1,6 +1,6 @@
---- a/pg_limit_runway--0.7.3.sql
-+++ b/pg_limit_runway--0.7.3.sql
-@@ -1255,18 +1255,19 @@
+--- a/pg_limit_runway--0.8.0.sql
++++ b/pg_limit_runway--0.8.0.sql
+@@ -1692,18 +1692,19 @@
  AS $$
    WITH x AS (
      SELECT @extschema@.limit_runway_urgency(p_rank_class, p_until_date, p_used_fraction,
@@ -25,7 +25,7 @@
             WHEN 'xid' THEN
               CASE WHEN p_object LIKE 'database %' THEN 'VACUUM (FREEZE);'
                    ELSE format('VACUUM (FREEZE) %s;', p_object) END
-@@ -1277,8 +1278,8 @@
+@@ -1714,8 +1715,8 @@
               -- carry the last partition's name. The name is quoted once with the suffix inside the
               -- quotes, so a mixed-case table gets "Events Tbl_20260301" and not "Events Tbl"_20260301.
               format('CREATE TABLE %I.%I PARTITION OF %I.%I FOR VALUES FROM (%L) TO (%L);',

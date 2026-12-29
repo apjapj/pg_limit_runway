@@ -4,10 +4,11 @@
 
 | Version | Supported | Why |
 |---|---|---|
-| 0.7.3 | **yes** | the current release; first PGXN release, public-tree cleanup and the optional PostgreSQL 19 lock finding |
+| 0.8.0 | **yes** | the current release; connection peaks from a minute sampler, and the idle-slot timeout date on PostgreSQL 18 and later |
+| 0.7.3 | yes, by updating | first PGXN release, public-tree cleanup and the optional PostgreSQL 19 lock finding |
 | 0.7.2 | yes, by updating | changes no SQL over 0.7.0 and aligns the control with the tag |
 | 0.6.0 | yes, by updating | adds `limit_runway_unwatched()`, a read-only function |
-| 0.5.2, 0.5.1, 0.5.0, 0.4.1, 0.4, 0.3 | yes, by updating | `ALTER EXTENSION pg_limit_runway UPDATE`, one update path per step to 0.7.3 |
+| 0.5.2, 0.5.1, 0.5.0, 0.4.1, 0.4, 0.3 | yes, by updating | `ALTER EXTENSION pg_limit_runway UPDATE`, one update path per step to 0.8.0 |
 | 0.2, 0.2.1, 0.2.2 | yes, by updating | the same chain reaches 0.6.0; 0.2.1 changed no SQL over 0.2 |
 | 0.1 | yes, by updating, and it was never tagged | the update path from 0.1 ships, but there is no public 0.1 to install from and no history, so no dates |
 

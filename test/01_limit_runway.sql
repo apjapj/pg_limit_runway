@@ -26,13 +26,13 @@ SELECT columns_are('limit_runway',
   'limit_runway has the columns docs/ranking.md describes, including state, then and unknowns, and '
   '0.4''s from_date, the last partition''s lower bound, appended so every earlier column keeps its place');
 -- 0.2: the sampler and the pruner write, so they are VOLATILE; 0.3: so are the two senders, which write
--- state and NOTIFY. Nothing else is, and nothing runs as its owner. limit_runway_urgency() only reads,
+-- state and NOTIFY; 0.8.0: so is the connection sampler. Nothing else is, and nothing runs as its owner. limit_runway_urgency() only reads,
 -- so it is STABLE and is not here.
 SELECT is((SELECT string_agg(p.proname, ',' ORDER BY p.proname) FROM pg_proc p JOIN pg_depend d ON d.objid = p.oid
             JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'pg_limit_runway'
            WHERE p.provolatile = 'v' OR p.prosecdef),
-          'limit_runway_notify,limit_runway_notify_resolved,limit_runway_prune,limit_runway_sample',
-          'only the sampler, the pruner and the two senders are VOLATILE, and none is SECURITY DEFINER: '
+          'limit_runway_notify,limit_runway_notify_resolved,limit_runway_prune,limit_runway_sample,limit_runway_sample_connections',
+          'only the two samplers, the pruner and the two senders are VOLATILE, and none is SECURITY DEFINER: '
           || 'the readers read, with the caller''s rights');
 
 -- ---------------------------------------------------------------- fixtures
@@ -134,7 +134,7 @@ SELECT is((SELECT count(*)::int FROM f WHERE until_date IS NOT NULL AND kind = '
 
 -- The count against the truth, for every shape: increments 1, -1, 3 and -3, cycling or not, at the end,
 -- one step before it, mid-way and never called (32 sequences). The count the view gives is compared with
--- the number of nextval() calls that actually succeed before the sequence fails or wraps. Piotr's review
+-- the number of nextval() calls that actually succeed before the sequence fails or wraps. The maintainer's review
 -- of 0.1 asked whether a descending CYCLE sequence was miscounted; this table found that it was not, and
 -- that any increment other than 1 was, in both directions.
 \o /dev/null

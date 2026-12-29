@@ -8,6 +8,8 @@ done
 val "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name LIKE 'lr_scen_%' OR usename LIKE 'lr_scen_%' OR datname = 'lr_scen_db'" >/dev/null
 val "SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots WHERE slot_name LIKE 'lr_scen_%' AND NOT active" >/dev/null
 psql_q -c "ALTER SYSTEM RESET max_slot_wal_keep_size" -c "SELECT pg_reload_conf()" >/dev/null
+# 0.8.0 (s21): the idle slot timeout exists from 18 only.
+[ "$VER" -ge 180000 ] && psql_q -c "ALTER SYSTEM RESET idle_replication_slot_timeout" -c "SELECT pg_reload_conf()" >/dev/null
 psql_q -c "DROP DATABASE IF EXISTS lr_scen_db" 2>/dev/null
 psql_q -c "DROP SCHEMA IF EXISTS $SCHEMA CASCADE" 2>/dev/null
 # 0.2: the samples, so no scenario inherits a series from another.

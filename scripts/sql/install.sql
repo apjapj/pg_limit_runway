@@ -21,7 +21,21 @@ CREATE TABLE public.limit_runway_script_install (
     route          text NOT NULL DEFAULT 'script',
     previous_version text
 );
-/* pg_limit_runway--0.7.3.sql
+/* pg_limit_runway--0.8.0.sql
+ *
+ * 0.8.0 reports connection headroom as a peak and dates idle slots. limit_runway_sample_connections(),
+ * meant to run every minute, records client connection counts for the server and for every role and
+ * database with a limit, and limit_runway_findings() reports the highest of them over
+ * limit_runway.peak_window (default 7 days) as state 'peak', where it used to report only the count
+ * at the moment it ran. Without samples the row is the count now, as before. On PostgreSQL 18 and
+ * later an inactive slot that idle_replication_slot_timeout will invalidate gets that date, and an
+ * invalidated slot names its invalidation_reason (17 and later). limit_runway_sequences() no longer
+ * deparses every DEFAULT in the database for every sequence: with 2000 serial tables a call of
+ * limit_runway_findings() went from about 30 s to under 1 s on a shared 4-CPU host, output unchanged.
+ * Every function now runs with search_path = pg_catalog, pg_temp, so a caller whose search_path puts
+ * a writable schema ahead of pg_catalog cannot shadow what the bodies call.
+ * No row type, view or existing grant changes over 0.7.3.
+ *
  *
  * 0.7.3 adds the optional PostgreSQL 19 lock fast-path overflow finding to limit_runway_findings():
  * on 19 or later it reads pg_stat_lock and reports a locks / server row when fastpath_exceeded is
@@ -140,6 +154,8 @@ RETURNS TABLE (
   dflt_coltype text
 )
 LANGUAGE plpgsql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 SET lock_timeout = '1s'
 AS $fn$
 #variable_conflict use_column
@@ -178,7 +194,13 @@ BEGIN
          JOIN pg_class     dc ON dc.oid = ad.adrelid
          JOIN pg_namespace dn ON dn.oid = dc.relnamespace
          JOIN pg_attribute da ON da.attrelid = ad.adrelid AND da.attnum = ad.adnum
-        WHERE da.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
+        -- Only for a sequence with no owning column, which is the only case that reads dl. As a
+        -- condition on the outer row the planner makes it a one-time filter, so the scan below is
+        -- skipped for every owned sequence. Without it each sequence deparsed every DEFAULT in the
+        -- database: 2000 serial tables were four million pg_get_expr() calls and about 15 to 30 s
+        -- per call of limit_runway_findings() (0.8.0, audit LR-2).
+        WHERE a.attname IS NULL
+          AND da.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
           -- Two DE-PARSED strings compared, NOT a ::regclass cast on the stored default. That cast resolves
           -- a name, and resolving a name checks the caller's privileges: for a role without USAGE on the
           -- sequence's schema it raised "permission denied for schema" and took the whole function down.
@@ -264,6 +286,8 @@ RETURNS TABLE (
   average_gap      interval
 )
 LANGUAGE sql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 AS $$
   WITH k AS (
     SELECT max(h.epoch) AS e FROM public.limit_runway_history h
@@ -312,6 +336,8 @@ COMMENT ON FUNCTION public.limit_runway_projection(text, text) IS
 CREATE FUNCTION public.limit_runway_project(p_kind text, p_object text, p_verb text)
 RETURNS TABLE (state text, until_date timestamptz, suffix text)
 LANGUAGE sql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 AS $$
   WITH p AS (SELECT * FROM public.limit_runway_projection(p_kind, p_object)),
   f AS (
@@ -385,6 +411,8 @@ RETURNS TABLE (
   average_gap       interval
 )
 LANGUAGE sql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 AS $$
   WITH p AS (
     SELECT * FROM public.limit_runway_projection(p_kind, p_object)
@@ -446,6 +474,8 @@ RETURNS TABLE (
   from_date      timestamptz
 )
 LANGUAGE plpgsql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 -- A monitor never waits behind a lock: a probe that cannot get one in time becomes "not established".
 SET lock_timeout = '1s'
 AS $fn$
@@ -479,7 +509,27 @@ DECLARE
   can_hist   boolean := has_table_privilege('public.limit_runway_history', 'SELECT');
   sample_thr numeric := coalesce(nullif(current_setting('limit_runway.sample_min_used', true), '')::numeric, 0.10);
   pj         record;
+  -- 0.8.0: the idle-slot date and the connection peak.
+  idle_to    interval;
+  idle_txt   text;
+  idle_at    timestamptz;
+  pk         numeric;
+  pk_at      timestamptz;
+  pk_now     boolean;
+  pk_obj     text;
+  peak_win   interval := interval '7 days';
+  peak_bad   text;
 BEGIN
+  -- limit_runway.peak_window is read once. A value that is not a positive interval does not fail the
+  -- whole call: the default is used and every connection row says so (audit LR-4).
+  BEGIN
+    peak_win := coalesce(nullif(current_setting('limit_runway.peak_window', true), '')::interval, interval '7 days');
+    IF peak_win <= interval '0' THEN
+      peak_bad := current_setting('limit_runway.peak_window', true); peak_win := interval '7 days';
+    END IF;
+  EXCEPTION WHEN data_exception THEN
+    peak_bad := current_setting('limit_runway.peak_window', true); peak_win := interval '7 days';
+  END;
   -- ---------------------------------------------------------------- sequences tied to a column
   -- s1 to s3, s11, s12. The limit is the tighter of the sequence's own and the COLUMN's type, found
   -- through pg_depend (s1: a bigint sequence on an int4 column). A failed insert still consumes a value
@@ -846,24 +896,50 @@ BEGIN
   -- ---------------------------------------------------------------- replication slots
   -- s8. With max_slot_wal_keep_size set, invalidation is the limit; unset, the disk is, which this
   -- tool cannot read.
+  -- 0.8.0, s21: on PostgreSQL 18 and later, idle_replication_slot_timeout invalidates a slot that has
+  -- been inactive longer than the setting, at the first checkpoint after that. It is a fixed date,
+  -- inactive_since plus the timeout, for physical and logical slots alike. It does not apply to a slot
+  -- that reserves no WAL (restart_lsn is NULL, and those are skipped here already) or to a synced
+  -- standby slot (docs/rate.md). Measured on 18.7 and 19.0: such a slot then reads wal_status 'lost'
+  -- with invalidation_reason 'idle_timeout'. The columns are read through to_jsonb() so the same body
+  -- runs on 14 to 16, which have no inactive_since, invalidation_reason or synced.
+  -- pg_settings gives the value in seconds whatever unit it was set in; 0 turns the timeout off.
+  idle_to := (SELECT nullif(setting, '0')::bigint * interval '1 second'
+                FROM pg_settings WHERE name = 'idle_replication_slot_timeout'
+                 AND current_setting('server_version_num')::int >= 180000);
+  -- As the server shows it ('1h', '7d'), for the sentences.
+  idle_txt := CASE WHEN idle_to IS NOT NULL THEN current_setting('idle_replication_slot_timeout') END;
   FOR r IN
-    SELECT slot_name, slot_type, active, wal_status, safe_wal_size,
-           pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, restart_lsn) AS retained
-      FROM pg_replication_slots WHERE restart_lsn IS NOT NULL OR wal_status = 'lost'
+    SELECT s.slot_name, s.slot_type, s.active, s.wal_status, s.safe_wal_size,
+           pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, s.restart_lsn) AS retained,
+           (to_jsonb(s) ->> 'inactive_since')::timestamptz AS inactive_since,
+           to_jsonb(s) ->> 'invalidation_reason' AS invalidation_reason,
+           coalesce((to_jsonb(s) ->> 'synced')::boolean, false) AS synced
+      FROM pg_replication_slots s WHERE s.restart_lsn IS NOT NULL OR s.wal_status = 'lost'
   LOOP
     kind := 'replication slot'; object := r.slot_name; until_date := NULL; from_date := NULL; "then" := '{}'; unknowns := '{}';
     current_value := r.retained; limit_value := NULL; used_fraction := NULL;
+    -- The date idle_replication_slot_timeout gives this slot, where it applies.
+    idle_at := CASE WHEN idle_to IS NOT NULL AND NOT r.active AND NOT r.synced AND r.inactive_since IS NOT NULL
+                    THEN r.inactive_since + idle_to END;
     IF r.wal_status = 'lost' THEN
       rank_class := 1; state := 'invalidated';
       detail := format('slot %s has been invalidated: its consumer must be rebuilt', r.slot_name);
+      IF r.invalidation_reason IS NOT NULL THEN
+        "then" := ARRAY[format('invalidation_reason is %s', r.invalidation_reason)];
+      END IF;
     ELSIF r.wal_status = 'unreserved' THEN
       rank_class := 1; state := 'about to be invalidated';
       detail := format('slot %s has passed max_slot_wal_keep_size: the next checkpoint invalidates it', r.slot_name);
+    ELSIF idle_at IS NOT NULL AND idle_at <= now() THEN
+      rank_class := 1; state := 'about to be invalidated'; until_date := idle_at;
+      detail := format('slot %s has been inactive since %s, past idle_replication_slot_timeout (%s): the next checkpoint invalidates it',
+                       r.slot_name, to_char(r.inactive_since, 'YYYY-MM-DD HH24:MI'), idle_txt);
     ELSIF r.safe_wal_size IS NOT NULL AND NOT r.active THEN
       rank_class := 3; state := 'no rate yet'; limit_value := r.safe_wal_size + r.retained;
       used_fraction := round(r.retained / nullif(r.safe_wal_size + r.retained, 0), 4);
       detail := format('inactive slot %s: %s bytes of WAL left before it is invalidated', r.slot_name, r.safe_wal_size);
-      CONTINUE WHEN used_fraction < min_used;
+      CONTINUE WHEN used_fraction < min_used AND (idle_at IS NULL OR idle_at > now() + date_window);
       IF can_hist THEN
         SELECT * INTO pj FROM public.limit_runway_project('replication slot', object, 'is invalidated');
         IF FOUND THEN
@@ -871,10 +947,30 @@ BEGIN
           IF pj.until_date IS NOT NULL THEN rank_class := 2; END IF;
         END IF;
       END IF;
+      -- The idle timeout is the date when it comes first, or when the WAL has no date at all.
+      IF idle_at IS NOT NULL AND idle_at <= now() + date_window AND (until_date IS NULL OR idle_at < until_date) THEN
+        rank_class := 2; state := 'date'; until_date := idle_at;
+        detail := detail || format('; idle_replication_slot_timeout (%s) invalidates it at the first checkpoint after %s, sooner than the WAL runs out',
+                                   idle_txt, to_char(idle_at, 'YYYY-MM-DD HH24:MI'));
+      ELSIF idle_at IS NOT NULL THEN
+        "then" := ARRAY[format('idle_replication_slot_timeout (%s) invalidates it at the first checkpoint after %s', idle_txt, to_char(idle_at, 'YYYY-MM-DD HH24:MI'))];
+      END IF;
     ELSIF r.safe_wal_size IS NULL AND NOT r.active THEN
-      rank_class := 5; state := 'not established';
-      detail := format('inactive slot %s retains %s bytes of WAL with max_slot_wal_keep_size unset: nothing invalidates it, and the limit is the disk holding pg_wal, which this tool cannot read', r.slot_name, r.retained);
-      unknowns := ARRAY[detail];
+      IF idle_at IS NOT NULL AND idle_at <= now() + date_window THEN
+        rank_class := 2; state := 'date'; until_date := idle_at;
+        detail := format('inactive slot %s, inactive since %s, is invalidated by idle_replication_slot_timeout (%s) at the first checkpoint after %s',
+                         r.slot_name, to_char(r.inactive_since, 'YYYY-MM-DD HH24:MI'), idle_txt, to_char(idle_at, 'YYYY-MM-DD HH24:MI'));
+        "then" := ARRAY['until then it retains WAL with max_slot_wal_keep_size unset, and the disk holding pg_wal, which this tool cannot read, is the other limit'];
+      ELSE
+        rank_class := 5; state := 'not established';
+        detail := format('inactive slot %s retains %s bytes of WAL with max_slot_wal_keep_size unset: nothing invalidates it, and the limit is the disk holding pg_wal, which this tool cannot read', r.slot_name, r.retained);
+        unknowns := ARRAY[detail];
+        IF idle_at IS NOT NULL THEN
+          detail := format('inactive slot %s retains %s bytes of WAL with max_slot_wal_keep_size unset: idle_replication_slot_timeout (%s) invalidates it at the first checkpoint after %s, and until then the limit is the disk holding pg_wal, which this tool cannot read',
+                           r.slot_name, r.retained, idle_txt, to_char(idle_at, 'YYYY-MM-DD HH24:MI'));
+          unknowns := ARRAY[detail];
+        END IF;
+      END IF;
     ELSE
       CONTINUE;
     END IF;
@@ -882,10 +978,17 @@ BEGIN
   END LOOP;
 
   -- ---------------------------------------------------------------- connections
-  -- s10. A peak against a limit, not a rate; in 0.1 the current count, since there is no history.
-  -- Per role and per database too. Superusers are exempt from both of those.
+  -- s10. A peak against a limit, not a rate. Per role and per database too. Superusers are exempt from
+  -- both of those.
   -- Without pg_read_all_stats a role sees other sessions with their type, user and database hidden, so
   -- every count would read low, down to 0 of N: not established, rather than "fine". Measured on 14 and 18.
+  -- 0.8.0, s22: the peak over limit_runway.peak_window (default 7 days) from the connection samples in
+  -- limit_runway_history, where there are any and this role can read them; the count now where there
+  -- are none, worded "current, not a peak" as before. An hourly sample misses a five-minute storm, so
+  -- limit_runway_sample_connections() is meant to run every minute (docs/history.md). The share is
+  -- against today's limit, so a limit raised since the peak lowers it, and it never passes 100%.
+  -- The contract for readers: state 'peak' is the one state whose current_value is the window's peak
+  -- (which includes now); 'full' and 'current, not a peak' carry the count now.
   IF NOT pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') THEN
     kind := 'connections'; object := 'server, roles and databases'; rank_class := 5; state := 'not established';
     current_value := NULL; limit_value := NULL; used_fraction := NULL; until_date := NULL; from_date := NULL; "then" := '{}';
@@ -894,31 +997,64 @@ BEGIN
     rank_label := lbl[rank_class]; RETURN NEXT;
   ELSE
     reserved := nullif(current_setting('reserved_connections', true), '')::int;
-    kind := 'connections'; object := 'server'; until_date := NULL; from_date := NULL; unknowns := '{}';
-    current_value := (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend');
-    limit_value := current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int - coalesce(reserved, 0);
-    used_fraction := round(current_value / nullif(limit_value, 0), 4);
-    "then" := CASE WHEN reserved IS NULL THEN ARRAY['reserved_connections does not exist before PostgreSQL 16: only superuser_reserved_connections is held back'] ELSE '{}' END;
-    IF used_fraction >= min_used THEN
-      rank_class := CASE WHEN current_value >= limit_value THEN 1 ELSE 4 END; rank_label := lbl[rank_class];
-      state := CASE WHEN rank_class = 1 THEN 'full' ELSE 'current, not a peak' END;
-      detail := format('%s of %s connections for ordinary roles in use', current_value, limit_value);
-      rank_label := lbl[rank_class]; RETURN NEXT;
-    END IF;
     FOR r IN
-      SELECT 'role' AS k, rolname AS name, rolconnlimit AS lim, (SELECT count(*) FROM pg_stat_activity WHERE usename = rolname AND backend_type = 'client backend') AS used
+      SELECT 'server' AS k, NULL::name AS name,
+             current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int - coalesce(reserved, 0) AS lim,
+             (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend') AS used
+      UNION ALL
+      SELECT 'role', rolname, rolconnlimit, (SELECT count(*) FROM pg_stat_activity WHERE usename = rolname AND backend_type = 'client backend')
         FROM pg_roles WHERE rolconnlimit >= 0 AND NOT rolsuper
       UNION ALL
       SELECT 'database', datname, datconnlimit, (SELECT count(*) FROM pg_stat_activity a WHERE a.datname = d.datname AND a.backend_type = 'client backend')
         FROM pg_database d WHERE datconnlimit >= 0
     LOOP
-      CONTINUE WHEN r.lim = 0 OR r.used::numeric / r.lim < min_used;
-      kind := 'connections'; object := format('%s %I', r.k, r.name); current_value := r.used; limit_value := r.lim;
-      used_fraction := round(r.used::numeric / r.lim, 4); until_date := NULL; from_date := NULL; unknowns := '{}';
-      rank_class := CASE WHEN r.used >= r.lim THEN 1 ELSE 4 END; rank_label := lbl[rank_class];
-      state := CASE WHEN rank_class = 1 THEN 'full' ELSE 'current, not a peak' END;
-      detail := format('%s of %s connections in use%s', r.used, r.lim, CASE WHEN rank_class = 1 THEN ': new sessions are refused' ELSE '' END);
-      "then" := ARRAY['superusers are exempt from this limit'];
+      CONTINUE WHEN r.lim <= 0;
+      kind := 'connections'; object := CASE WHEN r.k = 'server' THEN 'server' ELSE format('%s %I', r.k, r.name) END;
+      until_date := NULL; from_date := NULL; unknowns := '{}';
+      pk := NULL; pk_at := NULL; pk_obj := object;
+      IF can_hist THEN
+        SELECT h.position, h.sampled_at INTO pk, pk_at
+          FROM public.limit_runway_history h
+         WHERE h.kind = 'connections' AND h.object = pk_obj AND h.sampled_at >= now() - peak_win
+         ORDER BY h.position DESC, h.sampled_at DESC LIMIT 1;
+      END IF;
+      -- The higher of the peak and now: a storm in progress counts before the next sample.
+      IF pk IS NULL OR r.used >= pk THEN pk_now := true; ELSE pk_now := false; END IF;
+      current_value := CASE WHEN pk_now THEN r.used ELSE pk END;
+      limit_value := r.lim;
+      used_fraction := round(least(current_value, r.lim) / r.lim::numeric, 4);
+      CONTINUE WHEN used_fraction < min_used;
+      rank_class := CASE WHEN r.used >= r.lim THEN 1 ELSE 4 END;
+      th := CASE WHEN r.k = 'server' THEN
+                 CASE WHEN reserved IS NULL THEN ARRAY['reserved_connections does not exist before PostgreSQL 16: only superuser_reserved_connections is held back'] ELSE '{}' END
+            ELSE ARRAY['superusers are exempt from this limit'] END;
+      IF rank_class = 1 THEN
+        -- Full now is about now: the count, not the peak, so that state 'peak' alone marks a row
+        -- whose current_value is a peak (readers compute headroom from it).
+        state := 'full'; current_value := r.used; used_fraction := 1;
+        detail := CASE WHEN r.k = 'server' THEN format('%s of %s connections for ordinary roles in use', r.used, r.lim)
+                       ELSE format('%s of %s connections in use: new sessions are refused', r.used, r.lim) END;
+      ELSIF pk IS NULL THEN
+        state := 'current, not a peak';
+        detail := CASE WHEN r.k = 'server' THEN format('%s of %s connections for ordinary roles in use', r.used, r.lim)
+                       ELSE format('%s of %s connections in use', r.used, r.lim) END;
+        th := th || 'no connection samples in the peak window: schedule limit_runway_sample_connections() every minute to report the peak rather than the count now'::text;
+      ELSE
+        state := 'peak';
+        detail := format('%s of %s connections%s at the peak over the last %s (%s), %s in use now',
+                         current_value, r.lim, CASE WHEN r.k = 'server' THEN ' for ordinary roles' ELSE '' END,
+                         peak_win, CASE WHEN pk_now THEN 'now' ELSE to_char(pk_at, 'YYYY-MM-DD HH24:MI') END, r.used);
+        IF current_value >= r.lim THEN
+          detail := detail || ': new sessions were refused at the peak';
+        END IF;
+        IF current_value > r.lim THEN
+          th := th || format('the peak, %s, is above today''s limit of %s: the limit was lowered since', current_value, r.lim);
+        END IF;
+      END IF;
+      IF peak_bad IS NOT NULL THEN
+        th := th || format('limit_runway.peak_window is %L, not a positive interval: the default, 7 days, is used', peak_bad);
+      END IF;
+      "then" := th;
       rank_label := lbl[rank_class]; RETURN NEXT;
     END LOOP;
   END IF;
@@ -980,7 +1116,7 @@ END
 $fn$;
 
 COMMENT ON FUNCTION public.limit_runway_findings(numeric, interval) IS
-  'Every limit worth reporting, with its finding state (failing now, a date, no rate yet or not moving, a peak, not established), current value, limit, share used where meaningful, secondary facts in "then" and gaps in "unknowns". Never a negative count and never more than 100% used. Since 0.2, a projected date where limit_runway_history holds two samples in one unbroken series that moved. Since 0.4, a partition finding also carries from_date, the last partition''s lower bound, so the width is exact for limit_runway_command(). Read-only.';
+  'Every limit worth reporting, with its finding state (failing now, a date, no rate yet or not moving, a peak, not established), current value, limit, share used where meaningful, secondary facts in "then" and gaps in "unknowns". Never a negative count and never more than 100% used. Since 0.2, a projected date where limit_runway_history holds two samples in one unbroken series that moved. Since 0.4, a partition finding also carries from_date, the last partition''s lower bound, so the width is exact for limit_runway_command(). Since 0.8.0, connection rows are the peak over limit_runway.peak_window (default 7 days) where limit_runway_sample_connections() has recorded samples, and on PostgreSQL 18 and later an inactive slot carries the date idle_replication_slot_timeout invalidates it. Read-only.';
 
 
 -- ---------------------------------------------------------------- keys with nothing to watch
@@ -995,6 +1131,8 @@ RETURNS TABLE (
   reason   text
 )
 LANGUAGE sql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 SET lock_timeout = '1s'
 AS $$
   -- One row per integer column in a primary key or unique index. Included columns of a covering
@@ -1062,6 +1200,8 @@ CREATE FUNCTION public.limit_runway_text(min_used numeric DEFAULT 0.5,
                                               date_window interval DEFAULT interval '30 days')
 RETURNS SETOF text
 LANGUAGE sql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT format('[%s] %s %s: %s.', f.rank_label, f.kind, f.object, f.detail)
          || coalesce((SELECT ' Then: ' || string_agg(t, '; ') || '.' FROM unnest(f."then") t), '')
@@ -1078,7 +1218,7 @@ REVOKE EXECUTE ON FUNCTION public.limit_runway_text(numeric, interval) FROM PUBL
 REVOKE EXECUTE ON FUNCTION public.limit_runway_unwatched() FROM PUBLIC;
 
 -- ---------------------------------------------------------------- the sampler (0.2)
--- docs/history.md. Runs with the caller's rights, like everything here (Piotr, 2026-10-11): what it
+-- docs/history.md. Runs with the caller's rights, like everything here (the maintainer, 2026-10-11): what it
 -- cannot read it does not record, and says so in what it returns, so a series is never pulled down by a
 -- role that saw less. It consumes nothing it measures: no pg_current_xact_id(), and the one xid the
 -- INSERT takes is the only one per sample (s5). sampled_at is a parameter so fixtures can lay down a
@@ -1086,6 +1226,8 @@ REVOKE EXECUTE ON FUNCTION public.limit_runway_unwatched() FROM PUBLIC;
 CREATE FUNCTION public.limit_runway_sample(sampled_at timestamptz DEFAULT NULL)
 RETURNS TABLE (kind text, sampled bigint, below_threshold bigint, not_established bigint)
 LANGUAGE plpgsql
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 SET lock_timeout = '1s'
 AS $fn$
 #variable_conflict use_column
@@ -1219,6 +1361,8 @@ COMMENT ON FUNCTION public.limit_runway_sample(timestamptz) IS
 CREATE FUNCTION public.limit_runway_prune(older_than interval DEFAULT interval '35 days')
 RETURNS bigint
 LANGUAGE sql
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 AS $$
   WITH d AS (
     DELETE FROM public.limit_runway_history
@@ -1238,6 +1382,89 @@ COMMENT ON FUNCTION public.limit_runway_prune(interval) IS
 -- (an unreadable sequence comes back with no figures; the history is behind its own SELECT grant).
 REVOKE EXECUTE ON FUNCTION public.limit_runway_sample(timestamptz) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.limit_runway_prune(interval) FROM PUBLIC;
+
+-- ---------------------------------------------------------------- connection samples (0.8.0)
+-- Connection headroom is a peak, not a slope, and an hourly sample misses a five-minute storm
+-- (docs/history.md). This is the light sampler for it, meant to run every minute: it reads
+-- pg_stat_activity and the limits only, never a sequence or a table. It keeps the history small by
+-- writing a row only when a count is the highest so far in its clock hour, or the first of the hour,
+-- or the limit changed: the peak over any window is then the highest row in it, and a quiet hour costs
+-- one row per limit. Rows go to limit_runway_history with kind 'connections' and the finding's own
+-- object ('server', 'role "x"', 'database "y"'), epoch 0, since no rate is ever fitted to them.
+-- Runs with the caller's rights. Without pg_read_all_stats every count would read low, so it records
+-- nothing and says so rather than writing a low peak.
+CREATE FUNCTION public.limit_runway_sample_connections(sampled_at timestamptz DEFAULT NULL)
+RETURNS TABLE (kind text, sampled bigint, below_threshold bigint, not_established bigint)
+LANGUAGE plpgsql
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
+SET lock_timeout = '1s'
+AS $fn$
+#variable_conflict use_column
+DECLARE
+  at       timestamptz := coalesce(limit_runway_sample_connections.sampled_at, statement_timestamp());
+  reserved int;
+  n        bigint;
+  seen     bigint;
+BEGIN
+  IF NOT has_table_privilege('public.limit_runway_history', 'INSERT')
+     OR NOT has_table_privilege('public.limit_runway_history', 'SELECT') THEN
+    RAISE EXCEPTION USING ERRCODE = 'insufficient_privilege',
+      MESSAGE = 'limit_runway_sample_connections() needs SELECT and INSERT on limit_runway_history; nothing was sampled',
+      HINT = 'GRANT SELECT, INSERT ON limit_runway_history TO the role that runs the sample (INSTALL.md).';
+  END IF;
+  IF NOT pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') THEN
+    RETURN QUERY VALUES ('connections'::text, 0::bigint, 0::bigint, 1::bigint);
+    RETURN;
+  END IF;
+
+  reserved := nullif(current_setting('reserved_connections', true), '')::int;
+  WITH c(o, p, l) AS (
+    SELECT 'server'::text,
+           (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend')::numeric,
+           (current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int
+              - coalesce(reserved, 0))::numeric
+    UNION ALL
+    SELECT format('role %I', rolname),
+           (SELECT count(*) FROM pg_stat_activity WHERE usename = rolname AND backend_type = 'client backend')::numeric,
+           rolconnlimit::numeric
+      FROM pg_roles WHERE rolconnlimit > 0 AND NOT rolsuper
+    UNION ALL
+    SELECT format('database %I', datname),
+           (SELECT count(*) FROM pg_stat_activity a WHERE a.datname = d.datname AND a.backend_type = 'client backend')::numeric,
+           datconnlimit::numeric
+      FROM pg_database d WHERE datconnlimit > 0
+  ), w AS (
+    INSERT INTO public.limit_runway_history AS h (sampled_at, kind, object, position, limit_value, epoch)
+    SELECT at, 'connections', c.o, c.p, c.l, 0
+      FROM c
+      LEFT JOIN LATERAL (
+        SELECT max(x.position) AS top,
+               (array_agg(x.limit_value ORDER BY x.sampled_at DESC))[1] AS last_limit
+          FROM public.limit_runway_history x
+         WHERE x.kind = 'connections' AND x.object = c.o
+           AND x.sampled_at >= date_trunc('hour', at) AND x.sampled_at < at
+      ) b ON true
+     WHERE b.top IS NULL OR c.p > b.top OR c.l <> b.last_limit
+    ON CONFLICT DO NOTHING
+    RETURNING 1
+  )
+  SELECT (SELECT count(*) FROM w), (SELECT count(*) FROM c) INTO n, seen;
+
+  RETURN QUERY VALUES ('connections'::text, n, seen - n, 0::bigint);
+END
+$fn$;
+
+COMMENT ON FUNCTION public.limit_runway_sample_connections(timestamptz) IS
+  'Record client connection counts for the server and for every role and database with a connection '
+  'limit, in limit_runway_history under kind ''connections'', for the peak limit_runway_findings() '
+  'reports over limit_runway.peak_window (default 7 days). Writes a row only for a new high in the '
+  'clock hour, the first sample of the hour, or a changed limit. Needs pg_read_all_stats, or it records '
+  'nothing and returns not_established = 1. Schedule every minute; sampled_at is for fixtures. '
+  'below_threshold counts the limits it read and did not need to write.';
+
+REVOKE EXECUTE ON FUNCTION public.limit_runway_sample_connections(timestamptz) FROM PUBLIC;
+
 
 -- ===================================================================================================
 -- 0.3.0: the Detect stage. Alert on the projected date, one escalation per halving of the window.
@@ -1277,6 +1504,8 @@ CREATE FUNCTION public.limit_runway_urgency(
   p_within        interval)
 RETURNS integer
 LANGUAGE sql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT CASE
     WHEN p_rank_class = 1 THEN 7
@@ -1314,6 +1543,8 @@ CREATE FUNCTION public.limit_runway_notify(
   min_used numeric  DEFAULT 0.5)
 RETURNS bigint
 LANGUAGE plpgsql
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 -- A monitor never waits behind a lock, and reading a finding can wait for one. Same guard as the view.
 SET lock_timeout = '1s'
 AS $fn$
@@ -1389,6 +1620,8 @@ CREATE FUNCTION public.limit_runway_notify_resolved(
   min_used numeric  DEFAULT 0.5)
 RETURNS bigint
 LANGUAGE plpgsql
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 SET lock_timeout = '1s'
 AS $fn$
 DECLARE
@@ -1475,6 +1708,8 @@ RETURNS TABLE (
   note    text
 )
 LANGUAGE sql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 AS $$
   WITH x AS (
     SELECT public.limit_runway_urgency(p_rank_class, p_until_date, p_used_fraction,
@@ -1559,6 +1794,8 @@ RETURNS TABLE (
   note    text    -- the cost, or why this is not the fix
 )
 LANGUAGE sql STABLE
+-- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
+SET search_path = pg_catalog, pg_temp
 -- A monitor never waits behind a lock, and reading a finding can.
 SET lock_timeout = '1s'
 AS $$
@@ -1590,5 +1827,5 @@ COMMENT ON FUNCTION public.limit_runway_command(numeric) IS
 REVOKE EXECUTE ON FUNCTION public.limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.limit_runway_command(numeric) FROM PUBLIC;
 
-INSERT INTO public.limit_runway_script_install (version) VALUES ('0.7.3');
+INSERT INTO public.limit_runway_script_install (version) VALUES ('0.8.0');
 COMMIT;

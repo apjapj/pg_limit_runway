@@ -19,7 +19,7 @@ CREATE EXTENSION IF NOT EXISTS pgtap;
 DROP EXTENSION IF EXISTS pg_limit_runway;
 CREATE EXTENSION pg_limit_runway VERSION '0.3.0';
 \o
-SELECT plan(15);
+SELECT plan(17);
 
 -- ---------------------------------------------------------------- before the update
 SELECT hasnt_function('limit_runway_command', ARRAY['numeric'],
@@ -41,8 +41,12 @@ GRANT EXECUTE ON FUNCTION limit_runway_findings(numeric, interval) TO lr_up;
 ALTER EXTENSION pg_limit_runway UPDATE;
 
 -- ---------------------------------------------------------------- after the update
-SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'), '0.7.3',
+SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'), '0.8.0',
           'ALTER EXTENSION UPDATE reaches the version the control file declares');
+SELECT has_function('limit_runway_sample_connections', ARRAY['timestamp with time zone'],
+                    'the 0.7.3 -> 0.8.0 update adds the connection sampler');
+SELECT ok(NOT has_function_privilege('public', 'limit_runway_sample_connections(timestamptz)', 'EXECUTE'),
+          'the connection sampler is closed to PUBLIC, like limit_runway_sample()');
 SELECT ok(has_function_privilege('lr_up', 'limit_runway_findings(numeric,interval)', 'EXECUTE'),
           'the 0.5.2 -> 0.6.0 additive update kept a grant taken before it');
 SELECT has_function('limit_runway_unwatched', ARRAY[]::text[],

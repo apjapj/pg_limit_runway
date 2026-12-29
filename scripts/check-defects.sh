@@ -47,9 +47,13 @@ if [ "$mode" = container ]; then
         echo "check-defects.sh --container: the docker daemon is not answering${DOCKER_HOST:+ (DOCKER_HOST=$DOCKER_HOST)}" >&2
         exit 1
     fi
-    image="lr-ci:$v"; port=58$v; container="lr-ci-defects-$v"
+    # As ci/job.sh: an image tag such as 19.0 has the apt major 19, which names the pgTAP package and
+    # the port. Without APT_MAJOR the Dockerfile's default (18) installed pgTAP for the wrong major, so
+    # every control failed on 14 to 17 and 19.0 could not start ("invalid hostPort: 5819.0").
+    apt=${v%%[a-z]*}; apt=${apt%%.*}
+    image="lr-ci:$v"; port=58$apt; container="lr-ci-defects-$v"
     docker rm -f -v "$container" >/dev/null 2>&1
-    docker build -q --build-arg PG_MAJOR="$v" -t "$image" ci/ >/dev/null || exit 1
+    docker build -q --build-arg PG_MAJOR="$v" --build-arg APT_MAJOR="$apt" -t "$image" ci/ >/dev/null || exit 1
     docker run -d --rm --name "$container" -p 127.0.0.1:$port:5432 -e POSTGRES_PASSWORD=test "$image" postgres >/dev/null || exit 1
     trap 'docker rm -f -v "$container" >/dev/null 2>&1' EXIT
     for _ in $(seq 1 60); do pg_isready -q -h 127.0.0.1 -p $port && break; sleep 1; done

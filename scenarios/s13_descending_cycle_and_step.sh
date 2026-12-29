@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# s13: the two sequence shapes s3 does not reach. Raised by Piotr's review of 0.1: a descending CYCLE
+# s13: the two sequence shapes s3 does not reach. Raised by the maintainer's review of 0.1: a descending CYCLE
 # sequence, where a count of "values left" was suspected of printing the distance past the floor.
 #   s13_ring:  descending, INCREMENT -1, MINVALUE 10 MAXVALUE 20, CYCLE, seven rows in (20 down to 14).
 #   s13_step:  descending, INCREMENT -3, MINVALUE 10 MAXVALUE 21, no cycle, four rows in (21, 18, 15, 12):

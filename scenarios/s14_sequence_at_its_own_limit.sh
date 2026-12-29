@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# s14: a sequence standing at exactly its own MAXVALUE or MINVALUE. Raised by Piotr's review of 0.1:
+# s14: a sequence standing at exactly its own MAXVALUE or MINVALUE. Raised by the maintainer's review of 0.1:
 # the exhausted sentence said "the next value would be N", and at the sequence's own ceiling there is
 # no next value. nextval() raises "reached maximum value" and hands out nothing, so the message named
 # a number the server had already refused to produce, and an operator saw the two disagree.

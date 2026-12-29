@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # s12: rows loaded with EXPLICIT ids, the sequence never advanced (a COPY or restore without setval). The
 # sequence is not "nearly full": it is behind the data, and the very next default id collides. Measured
-# first by Piotr: five explicit ids, last_value 1, a subtraction of -4 and a usual check of 500% used.
+# first by the maintainer: five explicit ids, last_value 1, a subtraction of -4 and a usual check of 500% used.
 # Subtraction cannot measure this and the tool cannot fix it (advancing a sequence is a write), so the
 # finding is a state with a named fix, not a projection.
 . "$(dirname "$0")/lib.sh"

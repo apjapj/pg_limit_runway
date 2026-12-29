@@ -37,7 +37,7 @@ The partition comes first. The sequence is closer in every number a dashboard sh
 - **A cycling sequence** (s3, s13): before the wrap it is counted like any other, "N of M values left
   before it wraps to X", with `then: it cycles instead of failing: after the wrap, inserts collide with any
   keys still held from the last pass`. The count was checked against the inserts that then succeeded
-  (rate.md has the measurement, and why Piotr's proposal of no count for any cycling sequence was not
+  (rate.md has the measurement, and why the maintainer's proposal of no count for any cycling sequence was not
   needed). After the wrap it is "cycled into existing keys", and the finding says no `setval` fixes it.
 
 - **A DEFAULT partition** (s7): the row past the last bound went into the DEFAULT
