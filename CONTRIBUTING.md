@@ -141,7 +141,8 @@ reverse of the fix as `<id>.patch` with its `.meta` beside it; `defects/README.m
 5. `make lint`, `make prove` on every version the matrix declares (14 to 19), and the
    scenario suite green on each.
 6. Run `./scripts/release.sh` (dry run), then `./scripts/release.sh --prepare` and inspect the
-   archive. Follow [docs/release.md](docs/release.md); the script never tags, pushes or uploads.
+   archive. The release checklist stays with the maintainer's records and is not part of the
+   published tree; the script never tags, pushes or uploads.
 7. Tag it, one name at a time, never with `--tags`. A released tag is never edited,
    never amended and never moved.
 
