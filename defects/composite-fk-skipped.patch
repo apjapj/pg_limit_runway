@@ -1,6 +1,6 @@
---- a/pg_limit_runway--0.7.3.sql
-+++ b/pg_limit_runway--0.7.3.sql
-@@ -555,18 +555,14 @@
+--- a/pg_limit_runway--0.8.0.sql
++++ b/pg_limit_runway--0.8.0.sql
+@@ -685,18 +685,14 @@
        FROM pg_constraint con
        JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace
        JOIN pg_class p ON p.oid = con.confrelid JOIN pg_namespace pn ON pn.oid = p.relnamespace
@@ -22,7 +22,7 @@
         AND ca.atttypid IN ('int2'::regtype, 'int4'::regtype)
         AND pa.atttypid IN ('int4'::regtype, 'int8'::regtype) AND ca.atttypid <> pa.atttypid
    LOOP
-@@ -926,18 +922,14 @@
+@@ -1254,18 +1250,14 @@
        FROM pg_constraint con
        JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace cn ON cn.oid = c.relnamespace
        JOIN pg_class p ON p.oid = con.confrelid

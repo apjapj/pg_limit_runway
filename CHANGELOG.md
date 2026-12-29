@@ -1,5 +1,69 @@
 # pg_limit_runway changelog
 
+## 0.8.0 (2026-12-29)
+
+Connection headroom as a peak, and a date for idle slots on PostgreSQL 18 and later. The 0.7.3 ->
+0.8.0 update path replaces the bodies of `limit_runway_findings()` and `limit_runway_sequences()` and
+adds one function; no row type,
+view or existing grant changes.
+
+**Connection peaks.** New `limit_runway_sample_connections()`, meant to run every minute, records the
+client connection count for the server and for every role and database with a connection limit in
+`limit_runway_history` (kind `connections`). It writes a row only for a new high in the clock hour,
+the first sample of the hour, or a changed limit, so a quiet hour costs one row per limit.
+`limit_runway_findings()` then reports, for each connection limit, the highest count over
+`limit_runway.peak_window` (default 7 days) with `state = 'peak'`, the share against today's limit
+(capped at 100%), when the peak was, and the count now. An hourly sample misses a five-minute storm,
+which is why this is a separate, light sampler: it reads `pg_stat_activity` and the limits only.
+Without samples the row is the count now with `state = 'current, not a peak'`, as before, and its
+`then` says how to get a peak. A limit that is full now is still class 1 with the same detail.
+A `limit_runway.peak_window` that is not a positive interval falls back to 7 days and says so in
+each connection row's `then`, rather than failing the whole call. The sampler needs `pg_read_all_stats`; without it, it records nothing and returns
+`not_established = 1` rather than a low peak. It is closed to `PUBLIC` like `limit_runway_sample()`.
+
+**Idle slots (PostgreSQL 18 and later).** With `idle_replication_slot_timeout` set, an inactive slot
+that reserves WAL gets the date the timeout invalidates it, `inactive_since` plus the timeout, as a
+class 2 date. It applies to physical and logical slots alike and not to synced standby slots, as the
+PostgreSQL 18 documentation says. Past that date the slot is class 1, "about to be invalidated",
+because the next checkpoint invalidates it. A slot with `max_slot_wal_keep_size` set takes the sooner
+of the two dates; one without it, which 0.7.3 reported as "not established", now has the timeout's
+date. Measured on 18.7 and 19.0: an idle-timeout invalidation reads `wal_status = 'lost'`, which was
+already reported as invalidated; on 17 and later the row now names its `invalidation_reason`.
+
+**Compatibility for readers of `limit_runway_findings()`.** Columns and kinds are unchanged. A
+connection row's `current_value` and `used_fraction` are the peak once samples exist, not the count
+now, and its `state` can be the new value `peak`. `state = 'peak'` is the one marker: every
+connection row whose `current_value` is a peak carries it, and `full` and `current, not a peak` carry
+the count now, so a role full now reads as `full` with today's count even after a higher peak. A slot row's `state` can be `date`. pg_config_risk
+and pg_connection_cause do not read connection or slot rows today.
+
+**Cost with many sequences.** `limit_runway_sequences()`, which `limit_runway_findings()` and
+`limit_runway_sample()` both call, looked for a `DEFAULT nextval()` column for every sequence by
+deparsing every column default in the database, though it reads the result only for a sequence no
+column owns. With 2000 serial tables that was four million `pg_get_expr()` calls: one call of
+`limit_runway_findings()` took about 30 s on a shared 4-CPU host (about 15 s in the audit). The lookup
+now runs only for an unowned sequence; the same fixture takes under 1 s, and the findings are
+byte-identical (md5 over every non-connection row, PostgreSQL 18). The update script replaces the
+function's body with `CREATE OR REPLACE`.
+
+**Pinned search_path.** Every function now runs with `search_path = pg_catalog, pg_temp`, so a caller
+(or a sibling extension calling in) whose `search_path` puts a writable schema ahead of `pg_catalog`
+cannot shadow a function the bodies call. Under ordinary settings 0.7.3 was not exploitable; this
+closes the case where the caller's path is hostile. The update script sets it on every function, by
+`CREATE OR REPLACE` for the three replaced and `ALTER FUNCTION ... SET` for the rest, which changes no
+body or grant. One visible effect: a DEFAULT partition named in a partition finding is always
+schema-qualified now. `test/09_search_path.sql` checks the setting on every function and calls the
+readers and samplers with `now()` and `statement_timestamp()` shadowed.
+
+**Public tree.** The replication topology job's scripts (`ci/replication*.sh`,
+`ci/replication-standby.sql` and the topology runner script) run on the internal forge only and are left
+out of the public commit and the archive. Comments no longer name the maintainer outside the
+published maintainer field. The release kit is re-vendored from the shared one, whose public-release
+check now also looks for host, tool and personal names; the older copy here did not, which is why
+0.7.3 shipped them.
+
+**Repository.** The Dependabot configuration no longer names a reviewer account.
+
 ## 0.7.3
 
 First PGXN release. It adds one optional PostgreSQL 19 finding and the public-tree cleanup. The

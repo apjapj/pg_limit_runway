@@ -859,7 +859,7 @@ REVOKE EXECUTE ON FUNCTION @extschema@.limit_runway_findings(numeric, interval) 
 REVOKE EXECUTE ON FUNCTION @extschema@.limit_runway_text(numeric, interval) FROM PUBLIC;
 
 -- ---------------------------------------------------------------- the sampler (0.2)
--- docs/history.md. Runs with the caller's rights, like everything here (Piotr, 2026-10-11): what it
+-- docs/history.md. Runs with the caller's rights, like everything here (the maintainer, 2026-10-11): what it
 -- cannot read it does not record, and says so in what it returns, so a series is never pulled down by a
 -- role that saw less. It consumes nothing it measures: no pg_current_xact_id(), and the one xid the
 -- INSERT takes is the only one per sample (s5). sampled_at is a parameter so fixtures can lay down a

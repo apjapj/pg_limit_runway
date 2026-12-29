@@ -91,7 +91,7 @@ into the same keys, and the finding says so. The end of the data is read through
 column is the column (s12's plan used it); a column with no such index is "not established", never
 scanned. Otherwise the count, and later the projection, proceed from the position.
 
-**Before the wrap, a cycling sequence keeps its count.** Piotr's review of 0.1 asked whether a descending
+**Before the wrap, a cycling sequence keeps its count.** The maintainer's review of 0.1 asked whether a descending
 CYCLE sequence's count was the distance past its floor rather than the values remaining, and proposed
 giving no cycling sequence a count at all. Measured: s13's descending cycling sequence was given
 [4](../scenarios/evidence/s13_descending_cycle_and_step.pg18.txt) values left before the wrap, and exactly that many inserts
@@ -147,8 +147,19 @@ reported as retained WAL growing, not as a date.
   s10's role had [2](../scenarios/evidence/s10_connection_headroom.pg18.txt) of 2 in use while the server had
   [97](../scenarios/evidence/s10_connection_headroom.pg18.txt) slots for ordinary roles. Reported as the highest use over the
   window once there is history; 0.1 has none, so it reports the current count, labelled "current, not a
-  peak". Counting needs `pg_read_all_stats`; without it a role's counts would read low, so they are "not
+  peak". Since 0.8.0 the history comes from `limit_runway_sample_connections()`, every minute, and the
+  row is the highest count over `limit_runway.peak_window` (default 7 days), state "peak" (s22,
+  docs/history.md). Counting needs `pg_read_all_stats`; without it a role's counts would read low, so they are "not
   established" instead (INSTALL.md).
+
+- **Idle slots** (s21, PostgreSQL 18 and later): `idle_replication_slot_timeout` invalidates a slot
+  that has been inactive longer than the setting, at the first checkpoint after that, physical and
+  logical alike. It is a fixed date, `inactive_since` plus the timeout, so it needs no samples. The
+  PostgreSQL 18 documentation excludes slots that reserve no WAL and synced standby slots, and so does
+  the finding. 0, the default, turns it off, and 14 to 17 have no such setting. A slot with
+  `max_slot_wal_keep_size` set takes whichever date is sooner; past the timeout it is class 1, "about
+  to be invalidated", and after the checkpoint it reads `wal_status = 'lost'` with
+  `invalidation_reason = 'idle_timeout'`, measured on 18.7 and 19.0 in s21.
 
 ## Reading the two slopes directly
 

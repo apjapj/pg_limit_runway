@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# s18 (0.2): the sampler runs with the caller's rights (Piotr, 2026-10-11). Without the grants it says
+# s18 (0.2): the sampler runs with the caller's rights (the maintainer, 2026-10-11). Without the grants it says
 # what it could not read, and never records a low count.
 #   lr_scen_reader:   may read the findings, nothing on the history: the sampler refuses, naming the
 #                     grant, and the view says rates are not established.

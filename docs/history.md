@@ -2,7 +2,7 @@
 
 **For: whoever builds or reviews 0.2.** It turns [rate.md](rate.md)'s rules into objects, and every
 rule it relies on is stated there with its evidence; this page says how 0.2 implements them, what it
-costs, and what it still does not know. The four open questions were answered by Piotr on 2026-10-11
+costs, and what it still does not know. The four open questions were answered by the maintainer on 2026-10-11
 ("defaults"); the answers are recorded at the end and the sections above follow them.
 
 ## What 0.2 adds
@@ -118,7 +118,8 @@ landing a little after the boundary does not cost the series its anchor. The dat
   falling position starts a new epoch, so a negative rate cannot occur within one;
 - **a date only for limits with a rate.** Partitions and passwords keep their fixed dates. Connections
   stay "current, not a peak" (answer 3): an hourly sample does not see a five-minute storm, so a peak
-  from samples would understate the very thing it reports. A finer source is a later item.
+  from samples would understate the very thing it reports. A finer source is a later item, and 0.8.0
+  is it: see "Connection peaks" below.
 - **the ranking changes as ranking.md planned**: class 2, dated, includes projected dates on one
   timeline with the fixed ones; "no rate yet" and "not moving" stay in class 3. A state that is failing
   now (exhausted, behind the data, cycled) is never projected over: it stays class 1.
@@ -136,6 +137,30 @@ earlier draft said. A function cannot commit between batches, so batching inside
 pg_lock_tree learned that and made its batched prune a procedure. At an hourly sample of a few hundred
 limits, 35 days is a few hundred thousand narrow rows, and an index on `sampled_at` bounds the delete.
 
+## Connection peaks (0.8.0)
+
+The finer source answer 3 asked for. `limit_runway_sample_connections()` is a second sampler, meant to
+run every minute, that reads only `pg_stat_activity` and the connection limits: the server's share
+for ordinary roles, and every role and database with a limit. A minute catches a five-minute storm;
+it can still miss one shorter than a minute, and that is said rather than hidden.
+
+Sampling every minute would be 1,440 rows a day per limit if every sample were kept. The peak over a
+window is all the findings need, so a row is written only when the count is the highest so far in its
+clock hour, or is the first of the hour, or the limit changed. A quiet hour is one row per limit; a
+climbing one a few more; the worst case, a count rising every minute, is 60. The rows sit in
+`limit_runway_history` with kind `connections`, epoch 0, because no rate is ever fitted to them, and
+`limit_runway_prune()` removes them with everything else. Only `SELECT` and `INSERT` are needed, the
+same grants as `limit_runway_sample()`, so no `UPDATE` grant is added: an upsert into an hourly
+bucket would have needed one.
+
+`limit_runway_findings()` reads the highest row over `limit_runway.peak_window`, default 7 days, the
+same span as the slope, and takes the higher of that and the count now, so a storm in progress counts
+before the next sample. The share is against today's limit and never passes 100%: a limit lowered
+since the peak says so in `then`, and one raised since lowers the share. Without samples, or for a
+reader without `SELECT` on the history, the row is the count now, "current, not a peak", as before.
+Measured by scenario s22: three sessions for a role limited to 4, gone before the finding is read,
+reported as [3](../scenarios/evidence/s22_connection_peak.pg18.txt) of 4 at the peak and 0 now.
+
 ## What it does not do
 
 - It does not watch columns with no sequence (application-generated keys): there is nothing cheap to
@@ -149,11 +174,12 @@ limits, 35 days is a few hundred thousand narrow rows, and an index on `sampled_
 
 ## Decided, 2026-10-11
 
-Piotr answered the four open questions with "defaults":
+The maintainer answered the four open questions with "defaults":
 
 1. **The sampler runs with the caller's rights**, not as definer. Without the grants it says what it
    could not read ("not established"), and never records a low count.
 2. **Hourly** is the documented cadence, and **35 days** is kept, `limit_runway_prune()`'s default.
-3. **No connection peaks in 0.2.** Connections stay current state only; a finer source is a later item.
+3. **No connection peaks in 0.2.** Connections stay current state only; a finer source is a later item
+   (it came in 0.8.0, above).
 4. **Sequences are sampled from 10% used** (`limit_runway.sample_min_used`), and a key already in the
    table is always sampled, so a series never loses its start.

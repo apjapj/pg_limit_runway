@@ -16,7 +16,7 @@ export PGDATABASE="$db"
 
 psql -X -q -v ON_ERROR_STOP=1 -f scripts/sql/install.sql
 psql -X -q -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM limit_runway;" >/dev/null
-test "$(psql -X -At -c "SELECT version FROM limit_runway_script_install")" = "0.7.3"
+test "$(psql -X -At -c "SELECT version FROM limit_runway_script_install")" = "0.8.0"
 psql -X -q -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM limit_runway_sample();" >/dev/null
 
 if psql -X -q -v ON_ERROR_STOP=1 -f scripts/sql/install.sql >/dev/null 2>&1; then
@@ -40,7 +40,7 @@ psql -X -q -v ON_ERROR_STOP=1 -c "DROP EXTENSION pg_limit_runway"
 
 psql -X -q -v ON_ERROR_STOP=1 -f scripts/sql/install.sql
 psql -X -q -v ON_ERROR_STOP=1 -f scripts/sql/migrate.sql
-test "$(psql -X -At -c "SELECT version FROM limit_runway_script_install")" = "0.7.3"
+test "$(psql -X -At -c "SELECT version FROM limit_runway_script_install")" = "0.8.0"
 # The release script closes the readers; the script route must not open them.
 test "$(psql -X -At -c "SELECT has_function_privilege('public', 'limit_runway_findings(numeric,interval)', 'EXECUTE')")" = "f"
 test "$(psql -X -At -c "SELECT has_function_privilege('public', 'limit_runway_rate(text,text)', 'EXECUTE')")" = "f"

@@ -24,6 +24,7 @@ DROP FUNCTION IF EXISTS public.limit_runway_projection(text, text);
 DROP FUNCTION IF EXISTS public.limit_runway_project(text, text, text);
 DROP FUNCTION IF EXISTS public.limit_runway_sequences();
 DROP FUNCTION IF EXISTS public.limit_runway_sample(timestamptz);
+DROP FUNCTION IF EXISTS public.limit_runway_sample_connections(timestamptz);
 DROP FUNCTION IF EXISTS public.limit_runway_prune(interval);
 DROP FUNCTION IF EXISTS public.limit_runway_notify(text, interval, numeric);
 DROP FUNCTION IF EXISTS public.limit_runway_notify_resolved(text, interval, numeric);

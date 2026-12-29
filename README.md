@@ -6,10 +6,12 @@
 **What will break next.** Every hard limit in the database, and the date each one is reached.
 
 Part of [pg_incident_watch](https://github.com/apjapj/pg_incident_watch). Pure SQL, `CREATE EXTENSION pg_limit_runway`, no
-restart, no `shared_preload_libraries`. Status: **0.7.3**, with history, projected
+restart, no `shared_preload_libraries`. Status: **0.8.0**, with history, projected
 dates, alerting and the statements to act on them, tested on PostgreSQL 14 to 19, where 19.0 is the
-newest PostgreSQL major (`19.0`). On PostgreSQL 19 and later an optional lock fast-path overflow
-finding reads `pg_stat_lock`; PostgreSQL 14 to 18 are unchanged and never read that view. Install and
+newest PostgreSQL major (`19.0`). Connection headroom is the peak over the last 7 days once the
+minute sampler runs. On PostgreSQL 18 and later an idle slot gets the date
+`idle_replication_slot_timeout` invalidates it. On PostgreSQL 19 and later an optional lock fast-path
+overflow finding reads `pg_stat_lock`; PostgreSQL 14 to 18 are unchanged and never read that view. Install and
 grants: [INSTALL.md](INSTALL.md). What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 Changing it or releasing it: [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -85,8 +87,8 @@ limit and reports when each will be reached, soonest first.
 | **Transaction ID wraparound** | The server refuses new XIDs | `age(datfrozenxid)`, `age(relfrozenxid)` per table |
 | **MultiXact wraparound** | The same, for MultiXact IDs, and also MultiXact member space | `mxid_age(datminmxid)`, database level. `relminmxid` is per table and is not read: the limit is the database's, so there is no per-table MultiXact finding |
 | **Time-range partitions** | Inserts beyond the last partition fail, or land in DEFAULT | `pg_partitioned_table`, `pg_inherits`, `pg_get_expr(relpartbound, ...)` |
-| **Replication slots near invalidation** | The slot is invalidated and its consumer must be rebuilt | `pg_replication_slots.wal_status`, `safe_wal_size`, `max_slot_wal_keep_size` |
-| **Connection headroom** | New connections are refused | `max_connections`, `superuser_reserved_connections`, `reserved_connections` (PG 16+), per-role `rolconnlimit`, per-database `datconnlimit`, `pg_stat_activity` |
+| **Replication slots near invalidation** | The slot is invalidated and its consumer must be rebuilt | `pg_replication_slots.wal_status`, `safe_wal_size`, `max_slot_wal_keep_size`; on PostgreSQL 18 and later also `inactive_since` and `idle_replication_slot_timeout`, which give an idle slot a fixed invalidation date |
+| **Connection headroom** | New connections are refused | `max_connections`, `superuser_reserved_connections`, `reserved_connections` (PG 16+), per-role `rolconnlimit`, per-database `datconnlimit`, `pg_stat_activity`; reported as the peak over the last 7 days once `limit_runway_sample_connections()` runs every minute |
 | **Lock-table fast-path overflow (PostgreSQL 19+)** | Relation locks that do not fit the per-backend fast-path slots spill into the shared lock table, where many locks can exhaust it | `pg_stat_lock.fastpath_exceeded`, `waits`, `wait_time` and `max_locks_per_transaction`; the view exists only on 19 and later, so 14 to 18 produce no lock finding |
 | **Role passwords about to expire** | Logins fail | `pg_roles.rolvaliduntil` |
 

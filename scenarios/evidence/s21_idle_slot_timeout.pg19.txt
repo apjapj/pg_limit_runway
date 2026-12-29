@@ -1,0 +1,24 @@
+
+part 1: the default, 0, turns the timeout off (0)
+ PASS finding for lr_scen_idle: not established (class 5), unknowns %nothing invalidates it%
+
+part 2: idle_replication_slot_timeout = 1h
+
+what pg_limit_runway says
+ [date] replication slot lr_scen_idle: inactive slot lr_scen_idle, inactive since <date>, is invalidated by idle_replication_slot_timeout (1h) at the first checkpoint after <date>. Then: until then it retains WAL with max_slot_wal_keep_size unset, and the disk holding pg_wal, which this tool cannot read, is the other limit.
+ PASS the slot is inactive, with inactive_since set
+ PASS the finding's date is inactive_since plus one hour
+ PASS finding for lr_scen_idle: date (class 2), then %the disk holding pg_wal%
+
+part 3: idle_replication_slot_timeout = 1s, so the slot is already past it
+ PASS past the timeout, the slot is not invalidated until a checkpoint
+ PASS finding for lr_scen_idle: about to be invalidated (class 1)
+
+part 4: a checkpoint
+ after CHECKPOINT: lost, idle_timeout
+ PASS the checkpoint invalidated it, wal_status lost, invalidation_reason idle_timeout
+ PASS finding for lr_scen_idle: invalidated (class 1), then invalidation_reason is idle_timeout
+
+expected finding
+ an inactive slot gets the date idle_replication_slot_timeout gives it, inactive_since plus the
+ timeout; past it, the next checkpoint invalidates it, and then it says why it was invalidated.
