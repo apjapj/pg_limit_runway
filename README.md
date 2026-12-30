@@ -5,6 +5,8 @@
 
 **What will break next.** Every hard limit in the database, and the date each one is reached.
 
+![Terminal output of pg_limit_runway on PostgreSQL 18: a sequence at 93% of the integer limit with its projected run-out date, a partitioned table whose last partition ends on a known date, and the ALTER TABLE ... TYPE bigint fix with its cost.](https://github.com/apjapj/pg_incident_watch/raw/main/images/pg_limit_runway.png)
+
 Part of [pg_incident_watch](https://github.com/apjapj/pg_incident_watch). Pure SQL, `CREATE EXTENSION pg_limit_runway`, no
 restart, no `shared_preload_libraries`. Status: **0.8.0**, with history, projected
 dates, alerting and the statements to act on them, tested on PostgreSQL 14 to 19, where 19.0 is the
