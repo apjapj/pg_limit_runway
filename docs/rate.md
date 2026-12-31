@@ -176,6 +176,37 @@ reported as retained WAL growing, not as a date.
   to be invalidated", and after the checkpoint it reads `wal_status = 'lost'` with
   `invalidation_reason = 'idle_timeout'`, measured on 18.7 and 19.0 in s21.
 
+- **The shared lock table** (s28, 0.10.0): a peak, not a slope. Its size is
+  `max_locks_per_transaction` x (MaxBackends + `max_prepared_transactions`) locked objects, with twice
+  that many holder entries. MaxBackends follows each major's `InitializeMaxBackends()`: on 14 to 16
+  `max_connections` + `autovacuum_max_workers` + 1 + `max_worker_processes` + `max_wal_senders`; on 17
+  the same with + 2 for the 1; on 18 and 19 `autovacuum_worker_slots` in place of
+  `autovacuum_max_workers`. Measured with advisory locks from one session at default settings (100
+  connections): 14 failed after 12,880 against a size of 7,808, 15 after 12,784, 16 after 12,832, 17
+  after 13,008 against 7,872, 18 after 14,912 against 8,704, and 19.0, whose default
+  `max_locks_per_transaction` is 128, after exactly its size, 17,408: 19 allocates every shared hash
+  table in full and never grows one. On every version a new connection then failed with "out of shared
+  memory". Past the size on 14 to 18 is class 1 "past its size", since the failure point depends on
+  spare shared memory others also use; at the size on 19 it is "full".
+- **The `NOTIFY` queue** (s29, 0.10.0): a peak, against 1048576 pages before 17 and
+  `max_notify_queue_pages` from 17. Measured with 64 pages on 17 to 19: `pg_notification_queue_usage()`
+  climbed with a listener idle in a transaction, the sender got the server's `WARNING` at half full
+  naming that process, and at 1 the next `COMMIT` failed with "too many notifications in the NOTIFY
+  queue". The queue emptied as soon as the listener committed. A listener whose client did not read
+  held it too, on 14 to 19: its backend read state `idle`, `wait_event` `ClientWrite`, with a
+  transaction open and `backend_xmin` set. That shape is named as the holder; an idle-in-transaction
+  session only as a candidate, since whether it listens is not visible.
+- **TOAST value IDs** (s30, 0.10.0): an estimate, never a count. Measured on 14 to 19: after `VACUUM`,
+  the TOAST table's `reltuples` is the chunk count (18,000 for 6,000 values of two and four chunks);
+  `ANALYZE` of the table does not touch it; `chunk_id` is an `oid`, so the limit is the OID range above
+  the 16,384 reserved, 4,294,950,912. The table's owner is refused the `pg_toast` schema, so only a
+  superuser or `pg_read_all_data` can sample it. A TOAST table never vacuumed is not read by the
+  findings (autovacuum vacuums one on inserts alone, long before it holds a share of the limit).
+- **Columns** (s31, 0.10.0): a count, not a rate. Measured on 14 to 19: `pg_class.relnatts` counts
+  dropped columns, `VACUUM FULL` keeps them (1600 before and after), a `CREATE TABLE AS` copy starts again
+  from its live columns, a partition keeps its own count, and the next `ADD COLUMN` fails with "tables
+  can have at most 1600 columns".
+
 ## Reading the two slopes directly
 
 `limit_runway_findings()` carries one date and one sentence. When the 7-day and 24-hour slopes differ

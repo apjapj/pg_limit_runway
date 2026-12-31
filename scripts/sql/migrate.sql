@@ -2,7 +2,7 @@
 \set ON_ERROR_STOP on
 DO $$ BEGIN IF to_regclass('public.limit_runway_script_install') IS NULL THEN RAISE EXCEPTION 'the script route is not installed'; END IF; END $$;
 SELECT version AS installed_version FROM public.limit_runway_script_install \gset
-SELECT version = '0.9.0' AS v_current
+SELECT version = '0.10.0' AS v_current
 , version = '0.1' AS v_0_1
 , version = '0.2' AS v_0_2
 , version = '0.2.1' AS v_0_2_1
@@ -21,7 +21,7 @@ SELECT version = '0.9.0' AS v_current
 FROM public.limit_runway_script_install \gset
 BEGIN;
 \if :v_current
-\echo 'Already at 0.9.0; nothing to do.'
+\echo 'Already at 0.10.0; nothing to do.'
 \else
 \if :v_0_1
 \ir migrate-0.1--0.2.sql
@@ -39,6 +39,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_2
 \ir migrate-0.2--0.2.1.sql
@@ -55,6 +57,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_2_1
 \ir migrate-0.2.1--0.2.2.sql
@@ -70,6 +74,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_2_2
 \ir migrate-0.2.2--0.3.0.sql
@@ -84,6 +90,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_3_0
 \ir migrate-0.3.0--0.4.0.sql
@@ -97,6 +105,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_4_0
 \ir migrate-0.4.0--0.4.1.sql
@@ -109,6 +119,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_4_1
 \ir migrate-0.4.1--0.5.0.sql
@@ -120,6 +132,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_5_0
 \ir migrate-0.5.0--0.5.1.sql
@@ -130,6 +144,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_5_1
 \ir migrate-0.5.1--0.5.2.sql
@@ -139,6 +155,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_5_2
 \ir migrate-0.5.2--0.6.0.sql
@@ -147,6 +165,8 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_6_0
 \ir migrate-0.6.0--0.7.0.sql
@@ -154,28 +174,38 @@ BEGIN;
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_7_0
 \ir migrate-0.7.0--0.7.2.sql
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_7_1
 \ir migrate-0.7.1--0.7.2.sql
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_7_2
 \ir migrate-0.7.2--0.7.3.sql
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \if :v_0_7_3
 \ir migrate-0.7.3--0.8.0.sql
 \ir migrate-0.8.0--0.9.0.sql
+\ir migrate-0.9.0--0.9.1.sql
+\ir migrate-0.9.1--0.10.0.sql
 \endif
 \endif
-UPDATE public.limit_runway_script_install SET previous_version = version, version = '0.9.0';
+UPDATE public.limit_runway_script_install SET previous_version = version, version = '0.10.0';
 COMMIT;

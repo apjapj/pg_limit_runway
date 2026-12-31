@@ -1,0 +1,23 @@
+
+the highest values limit_runway_keys() reads, and why a key is no counter
+ object | key_kind | share_of_max | not_counter
+ lr_scen.s26_orders.id | primary key | 0.9765 | f
+ lr_scen.s26_stmt_history.queryid | unique index | | t
+ lr_scen.s26_tokens.id | primary key | 0.9991 | t
+(3 rows)
+
+
+what pg_limit_runway says
+ [no rate yet] key lr_scen.s26_orders.id: 50482647 of 2147483647 values left above the highest key, 2097001000 (integer primary key, numbered by the application). Then: the application numbers this key, so its own scheme decides the next value: the count assumes keys keep rising from the highest one.
+
+checks
+ PASS the hash keys' highest values are past half the bigint maximum, which 0.9.0 reported
+ PASS finding for lr_scen.s26_stmt_history.queryid: none
+ PASS finding for lr_scen.s26_tokens.id: none
+ PASS limit_runway_unwatched() names the composite key
+ PASS and says the single-column key's values are spread like a hash
+ PASS finding for lr_scen.s26_orders.id: no rate yet (class 3), then %the application numbers this key%
+
+expected finding
+ s26_orders.id only: 97.6% used, no rate yet. The two hash keys are no finding, and
+ limit_runway_unwatched() says why for each.

@@ -1,0 +1,9 @@
+id=composite-key-counted
+class=logic
+found=a daily check on PostgreSQL 18 with the family installed, 2026-12-31: pg_query_regress's queryid
+fixed=0.9.1
+test=test/11_not_counter_keys.sql
+detail=0.9.0 read every integer column of a primary key or unique index as a counter, so a column that
+       is a later column of a composite key, such as a pg_stat_statements queryid in (sampled_at, dbid,
+       queryid, toplevel), was reported near the bigint limit from its first rows. test/11 builds that
+       key; this patch removes the later-column rule and must make it fail.

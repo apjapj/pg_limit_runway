@@ -1,0 +1,27 @@
+
+limit_runway_findings() with 20000 tables and default lock settings
+ 0 errors
+
+what pg_limit_runway says
+ [no rate yet] sequence lr_cat.seqd.id: 2482648 of 2147483647 values left (integer, ascending).
+ [no rate yet] key lr_cat.t1.id: 6482647 of 2147483647 values left above the highest key, 2141001000 (integer primary key, numbered by the application). Then: the application numbers this key, so its own scheme decides the next value: the count assumes keys keep rising from the highest one.
+
+the keys left for a later call (counts vary with the other scenarios' tables, so only the shape)
+not checked: N keys numbered by the application were not read (...)
+
+checks
+ PASS limit_runway_findings() completes within 30 s
+ PASS and holds no AccessShareLock on the tables it read when it returns
+ PASS the peak number of locks held by the call stays below 400
+ PASS finding for lr_cat.t1.id: no rate yet (class 3), then %the application numbers this key%
+ PASS the sequence reader still reports the identity near its limit
+ PASS keys past limit_runway.key_reads are one not-established row
+ PASS limit_runway_text() completes within 30 s
+ PASS limit_runway_sample() completes within 30 s
+ PASS limit_runway_notify() completes within 30 s
+ PASS limit_runway_unwatched() completes within 30 s
+ PASS with limit_runway.key_reads 25000 every key is read and none is left
+
+expected finding
+ No error. lr_cat.t1.id: 99.7% used, no rate yet; lr_cat.seqd.id reported by the sequence reader;
+ the keys past limit_runway.key_reads are one not-established row; no lock left, peak below 400.

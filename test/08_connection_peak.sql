@@ -77,7 +77,7 @@ DELETE FROM limit_runway_history WHERE kind = 'connections';
 CREATE TEMP TABLE s1 AS SELECT * FROM limit_runway_sample_connections(date_trunc('hour', now()) + interval '1 minute');
 CREATE TEMP TABLE s2 AS SELECT * FROM limit_runway_sample_connections(date_trunc('hour', now()) + interval '2 minutes');
 \o
-SELECT ok((SELECT sampled FROM s1) >= 2 AND (SELECT sampled FROM s2) = 0,
+SELECT ok((SELECT sampled FROM s1 WHERE kind = 'connections') >= 2 AND (SELECT sampled FROM s2 WHERE kind = 'connections') = 0,
           'the first sample of the hour writes every limit (server and role); a second with nothing higher writes none');
 
 -- Without pg_read_all_stats it records nothing and says not established.
@@ -89,7 +89,7 @@ SET LOCAL ROLE lr_pk_sampler;
 CREATE TEMP TABLE s3 AS SELECT * FROM limit_runway_sample_connections(date_trunc('hour', now()) + interval '3 minutes');
 RESET ROLE;
 \o
-SELECT ok((SELECT sampled = 0 AND not_established = 1 FROM s3),
+SELECT ok((SELECT sampled = 0 AND not_established = 1 FROM s3 WHERE kind = 'connections'),
           'without pg_read_all_stats the sampler writes nothing and returns not_established 1');
 
 SELECT * FROM finish();

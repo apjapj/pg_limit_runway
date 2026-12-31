@@ -21,9 +21,48 @@ CREATE TABLE public.limit_runway_script_install (
     route          text NOT NULL DEFAULT 'script',
     previous_version text
 );
-/* pg_limit_runway--0.9.0.sql
+/* pg_limit_runway--0.10.0.sql
  *
  * Which hard limit will we hit next, and when?
+ *
+ * 0.10.0 watches four more hard limits:
+ *   lock table     server  the shared lock table (max_locks_per_transaction x (max_connections +
+ *                          background processes + max_prepared_transactions) entries), as a peak from
+ *                          the per-minute sampler. Before 19 a full table borrows spare shared memory
+ *                          and fails later; on 19 the size is fixed. Names the process holding most.
+ *   notify queue   server  pg_notification_queue_usage(), as a peak. A full queue makes every COMMIT
+ *                          that sent NOTIFY fail. Names a listener that is not reading, or one idle in
+ *                          a transaction, where pg_read_all_stats allows; the server log names it too.
+ *   toast values   table   value IDs used in one TOAST table against 4,294,950,912, an estimate: chunks
+ *                          from reltuples, values per chunk from ten small TID-range reads (no scan,
+ *                          no TABLESAMPLE). Tables whose TOAST holds under 1% of the IDs are skipped.
+ *   columns        table   relnatts against 1600, dropped columns included: they keep their numbers
+ *                          until the table is rewritten by a copy, not by VACUUM FULL.
+ * limit_runway_sample_connections() now returns three rows (connections, lock table, notify queue) and
+ * limit_runway_sample() one more (toast values). Three helpers are new and open to PUBLIC like the
+ * others: limit_runway_lock_table(), limit_runway_notify_queue(), limit_runway_toast_values().
+ *
+ *
+ * 0.9.1
+ *
+ * 0.9.1 stops a false alarm in the 0.9.0 key check. 0.9.0 read every integer column of a primary key
+ * or unique index that has no sequence as a counter the application numbers, and reported it once its
+ * highest value passed half its type's maximum. Two kinds of column are not counters, and a column
+ * that holds a hash, such as a pg_stat_statements queryid, has a highest value near the bigint
+ * maximum from its first rows:
+ *   a later column of a composite key, such as id in (tenant_id, id): the key is the combination, so
+ *     this column need not rise at all, and its highest value says nothing about running out;
+ *   a key column whose values are spread like a hash, random or time-based number: the four highest
+ *     distinct values lie far apart and unevenly, and the table holds far fewer rows than the range
+ *     between its lowest and highest value.
+ * The leading column of a composite key is still read, with the same spread rule over its distinct
+ * values, so a partitioned table's application-numbered id in (id, created_at) is still dated.
+ * Neither is a finding or sampled now; limit_runway_unwatched() lists each with the reason. A key the
+ * application counts up, however close to its limit, is still reported: its highest values lie close
+ * together, or the rows fill most of its range.
+ *
+ *
+ * 0.9.0
  *
  * 0.9.0 stops dating a limit from too little history. 0.8.0 gave a projected date from any two samples,
  * and in a lab two samples taken two seconds apart dated a limit "tomorrow", which the alerts then
@@ -183,17 +222,53 @@ RETURNS TABLE (
 LANGUAGE plpgsql STABLE
 -- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
 SET search_path = pg_catalog, pg_temp
+-- 0.9.1: no JIT. Its catalog queries are estimated costly on a large catalog, and compiling them
+-- took 0.6 s each on 20,000 tables, longer than running them.
+SET jit = off
 SET lock_timeout = '1s'
 AS $fn$
 #variable_conflict use_column
 DECLARE
   q       record;
+  b       record;
   colmin  numeric;
   lv      numeric;
   called  boolean;
+  lvmap   jsonb := '{}';
+  part    jsonb;
+  budget  numeric := greatest(current_setting('max_locks_per_transaction')::numeric,
+                              current_setting('max_locks_per_transaction')::numeric
+                                * (current_setting('max_connections')::numeric
+                                   + current_setting('max_prepared_transactions')::numeric) / 10);
 BEGIN
+  -- 0.9.1: every readable sequence's last_value and is_called, read in batches of one statement each,
+  -- at most a quarter of the lock budget and 500 sequences, rolled back once read so the locks go.
+  -- One statement per sequence was 2 to 4 s on 20,000 serial tables. A batch that fails (a sequence
+  -- locked or dropped) leaves its sequences to be read one at a time below.
+  FOR b IN
+    SELECT string_agg(format('SELECT %s::text AS o, last_value::numeric AS lv, is_called FROM %I.%I',
+                             x.oid, x.nspname, x.relname), ' UNION ALL ') AS q
+      FROM (SELECT s.oid, sn.nspname, s.relname,
+                   (row_number() OVER (ORDER BY s.oid) - 1)
+                     / greatest(10, least(500, floor(budget / 4)))::int AS g
+              FROM pg_class s JOIN pg_namespace sn ON sn.oid = s.relnamespace
+             WHERE s.relkind = 'S' AND sn.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND NOT pg_is_other_temp_schema(sn.oid)
+               -- CASE, so the sequence privilege is asked only of a sequence, whatever order the planner picks
+               AND CASE WHEN s.relkind = 'S' THEN has_schema_privilege(sn.oid, 'USAGE')
+                                                  AND has_sequence_privilege(s.oid, 'SELECT') END) x
+     GROUP BY x.g
+  LOOP
+    part := NULL;
+    BEGIN
+      EXECUTE 'SELECT jsonb_object_agg(o, jsonb_build_array(lv, is_called)) FROM (' || b.q || ') z' INTO part;
+      RAISE SQLSTATE 'LR901';
+    EXCEPTION WHEN SQLSTATE 'LR901' THEN lvmap := lvmap || coalesce(part, '{}');
+              WHEN lock_not_available OR undefined_table OR insufficient_privilege THEN NULL;
+    END;
+  END LOOP;
   FOR q IN
-    SELECT sn.nspname AS q_seq_schema, s.relname AS q_seq_name, sq.seqincrement AS q_inc,
+    SELECT s.oid AS q_oid, sn.nspname AS q_seq_schema, s.relname AS q_seq_name, sq.seqincrement AS q_inc,
            sq.seqmax AS q_seqmax, sq.seqmin AS q_seqmin, sq.seqcycle AS q_seqcycle,
            tn.nspname AS q_tbl_schema, t.relname AS q_tbl_name, t.oid AS q_tbl_oid,
            a.attname AS q_attname, a.attnum AS q_attnum, a.atttypid AS q_atttypid,
@@ -234,7 +309,11 @@ BEGIN
           -- s18 asserts that a role without grants gets "not established" rather than an error, and it
           -- caught exactly that. Both sides here are deparsed under the same search_path, so they agree
           -- about qualification.
-          AND pg_get_expr(ad.adbin, ad.adrelid) = format('nextval(%L::regclass)', s.oid::regclass::text)
+          -- 0.9.1: deparsed with no relation (0), as a nextval() default names none of its columns:
+          -- pg_get_expr(adbin, adrelid) opens the table and holds its lock to the end of the call, one
+          -- lock per table with a DEFAULT. A generated column's expression does name columns, and is
+          -- never a nextval() default, so it is not deparsed at all.
+          AND CASE WHEN da.attgenerated = '' THEN pg_get_expr(ad.adbin, 0) END = format('nextval(%L::regclass)', s.oid::regclass::text)
         ORDER BY dn.nspname, dc.relname, da.attnum
         LIMIT 1
      ) dl ON true
@@ -258,11 +337,15 @@ BEGIN
                    ELSE format('%I.%I.%I', q.q_tbl_schema, q.q_tbl_name, q.q_attname) END;
     readable := q.q_can_read; locked := false;
     nv := NULL; cur := NULL; step := NULL; eff := NULL; nleft := NULL; total := NULL; wraps := NULL; frac := NULL;
-    IF readable THEN
+    IF readable AND lvmap ? q.q_oid::text THEN
+      lv := (lvmap -> q.q_oid::text ->> 0)::numeric;
+      called := (lvmap -> q.q_oid::text ->> 1)::boolean;
+    ELSIF readable THEN
       BEGIN
         EXECUTE format('SELECT last_value, is_called FROM %I.%I', q.q_seq_schema, q.q_seq_name) INTO lv, called;
-      EXCEPTION WHEN lock_not_available THEN
-        locked := true;
+        RAISE SQLSTATE 'LR901';   -- 0.9.1: roll this block back, so its locks go now; the values read stay
+      EXCEPTION WHEN SQLSTATE 'LR901' THEN NULL;
+                WHEN lock_not_available THEN locked := true;
       END;
     END IF;
     IF readable AND NOT locked THEN
@@ -317,52 +400,89 @@ RETURNS TABLE (
   readable    boolean,
   max_value   numeric,
   read_at     timestamptz,
-  reason      text
+  reason      text,
+  not_counter text
 )
 LANGUAGE plpgsql STABLE
 SET search_path = pg_catalog, pg_temp
+-- 0.9.1: no JIT. Its catalog queries are estimated costly on a large catalog, and compiling them
+-- took 0.6 s each on 20,000 tables, longer than running them.
+SET jit = off
 SET lock_timeout = '1s'
 AS $fn$
 #variable_conflict use_column
 DECLARE
-  r record;
+  r       record;
+  top     numeric[];
+  lowest  numeric;
+  nxt     numeric;
+  gaps    numeric[];
+  sampled text[] := '{}';
+  cap     int;
+  budget  numeric;
+  n_read  int := 0;
+  raw     text;
+  tb      record;
 BEGIN
+  -- 0.9.1: each key's reads run in a block that is rolled back once the values are in hand, so its
+  -- locks go at once instead of piling up to the end of the transaction. 0.9.0 kept them, and on a
+  -- server with 20,000 tables one call took more locks than the shared lock table holds: "out of
+  -- shared memory", for this call and for any other session needing a lock meanwhile. Two bounds
+  -- remain. A key whose one read would lock more relations at once (a partitioned table's partitions
+  -- and every index the planner opens) than a tenth of the lock table, and at least
+  -- max_locks_per_transaction, is not read. And at most limit_runway.key_reads keys (default 1000)
+  -- are read per call, riskiest first: keys already sampled, then int2, int4, int8, larger tables first.
+  raw := current_setting('limit_runway.key_reads', true);
+  cap := CASE WHEN raw ~ '^\s*[0-9]{1,9}\s*$' AND raw::int > 0 THEN raw::int ELSE 1000 END;
+  -- 0.10.0: and none once the statement's time budget is spent (limit_runway_time_budget()).
+  SELECT * INTO tb FROM public.limit_runway_time_budget();
+  budget := greatest(current_setting('max_locks_per_transaction')::numeric,
+                     current_setting('max_locks_per_transaction')::numeric
+                       * (current_setting('max_connections')::numeric + current_setting('max_prepared_transactions')::numeric) / 10);
+  IF p_read AND has_table_privilege('public.limit_runway_history', 'SELECT') THEN
+    SELECT coalesce(array_agg(DISTINCT h.object), '{}') INTO sampled
+      FROM public.limit_runway_history h WHERE h.kind = 'key';
+  END IF;
   FOR r IN
     -- One row per integer column in a primary key or unique index. Included columns of a covering
     -- unique index are not key columns, hence the indnkeyatts bound; expression indexes are skipped
     -- because their key is not a column.
-    WITH key_cols AS (
-      SELECT con.conrelid, u.attnum,
-             CASE con.contype WHEN 'p' THEN 'primary key' ELSE 'unique constraint' END AS key_kind
-        FROM pg_constraint con, unnest(con.conkey) AS u(attnum)
+    -- 0.9.1: each key carries its width, the column's place in it and its column list. A column is
+    -- taken from the key that tells most about it: a key of that column alone, else a composite key it
+    -- leads (a partitioned table's (id, created_at), whose leading id is read, with the spread rule
+    -- below over its distinct values), else the narrowest key it is a later column of, which is no
+    -- counter: (tenant_id, id) numbers id per tenant, or not at all.
+    WITH RECURSIVE key_cols AS (
+      -- 0.9.1: the key's columns as numbers; their names are looked up only for the keys left at the end.
+      SELECT con.conrelid, u.attnum, u.ord,
+             CASE con.contype WHEN 'p' THEN 'primary key' ELSE 'unique constraint' END AS key_kind,
+             cardinality(con.conkey) AS width, con.conkey::int2[] AS key_nums
+        FROM pg_constraint con, unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord)
        WHERE con.contype IN ('p', 'u')
       UNION ALL
-      SELECT i.indrelid, kk.attnum, 'unique index'
+      SELECT i.indrelid, kk.attnum, kk.ord, 'unique index', i.indnkeyatts::int,
+             (i.indkey::int2[])[0:i.indnkeyatts - 1]
         FROM pg_index i
         CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS kk(attnum, ord)
        WHERE i.indisunique AND i.indpred IS NULL AND i.indexprs IS NULL
          AND kk.ord <= i.indnkeyatts
     ),
     cols AS (
-      SELECT DISTINCT ON (conrelid, attnum) conrelid, attnum, key_kind
+      SELECT DISTINCT ON (conrelid, attnum) conrelid, attnum, ord, key_kind, width, key_nums
         FROM key_cols
-       ORDER BY conrelid, attnum, (key_kind = 'primary key') DESC, key_kind
-    )
-    SELECT format('%I.%I.%I', n.nspname, c.relname, a.attname) AS obj,
-           c.oid AS relid, n.nspname, c.relname, a.attname AS col, a.attnum, kc.key_kind AS kk,
-           format_type(a.atttypid, NULL) AS ct,
-           CASE a.atttypid WHEN 'int2'::regtype THEN 32767::numeric
-                           WHEN 'int4'::regtype THEN 2147483647::numeric
-                           ELSE 9223372036854775807::numeric END AS tmax,
-           (SELECT ic.oid::regclass::text
-              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam
-             WHERE i.indrelid = c.oid AND i.indkey[0] = a.attnum AND am.amname = 'btree'
-               AND i.indpred IS NULL AND i.indisvalid
-             ORDER BY i.indisunique DESC, ic.relpages, ic.oid LIMIT 1) AS idx
-      FROM cols kc
-      JOIN pg_class c     ON c.oid = kc.conrelid
-      JOIN pg_namespace n ON n.oid = c.relnamespace
-      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = kc.attnum
+       ORDER BY conrelid, attnum, (width = 1) DESC, (ord = 1) DESC, width, (key_kind = 'primary key') DESC, key_kind
+    ),
+    -- 0.9.1: the candidates first, with every filter applied, so the partition walk and the lock count
+    -- below run only for keys that can be read: on 20,000 serial tables, none.
+    -- MATERIALIZED, so the cheap filters and the pg_depend test run before any DEFAULT is deparsed:
+    -- left to the planner, it deparsed the DEFAULT of all 20,000 serial columns first.
+    cand0 AS MATERIALIZED (
+      SELECT kc.conrelid, kc.attnum, kc.ord, kc.key_kind, kc.width, kc.key_nums,
+             c.relkind, c.reltuples, n.nspname, c.relname, a.attname, a.atttypid, a.attgenerated
+        FROM cols kc
+        JOIN pg_class c     ON c.oid = kc.conrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = kc.attnum
      WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
        AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
        AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
@@ -376,29 +496,119 @@ BEGIN
             AND d.refclassid = 'pg_class'::regclass
             AND d.refobjid = c.oid AND d.refobjsubid = a.attnum
             AND d.deptype IN ('a', 'i'))
+    ),
+    cand AS (
+      SELECT k.* FROM cand0 k
        -- A nextval() default has no dependency, but the sequence path already watches it.
-       AND NOT EXISTS (
-         SELECT 1 FROM pg_attrdef ad
-          WHERE ad.adrelid = c.oid AND ad.adnum = a.attnum
-            AND pg_get_expr(ad.adbin, ad.adrelid) ILIKE 'nextval(%')
-     ORDER BY 1
+       -- 0.9.1: deparsed with no relation, so no table is locked (see limit_runway_sequences()), and
+       -- only for the columns left after the filters above.
+       WHERE NOT coalesce((SELECT CASE WHEN k.attgenerated = '' THEN pg_get_expr(ad.adbin, 0) END ILIKE 'nextval(%'
+                             FROM pg_attrdef ad WHERE ad.adrelid = k.conrelid AND ad.adnum = k.attnum), false)
+    ),
+    -- 0.9.1: every relation under a partitioned table, from pg_inherits (pg_partition_tree() would lock
+    -- each one), for the lock count of one read and the row estimate.
+    tree AS (
+      SELECT DISTINCT conrelid AS root, conrelid AS relid FROM cand
+      UNION
+      SELECT t.root, i.inhrelid FROM tree t JOIN pg_inherits i ON i.inhparent = t.relid
+    ),
+    cost AS (
+      SELECT t.root, count(*) + sum((SELECT count(*) FROM pg_index ix WHERE ix.indrelid = t.relid)) AS locks,
+             sum(greatest(tc.reltuples, 0)) AS rows_est, bool_or(tc.reltuples >= 0 AND tc.relkind <> 'p') AS counted
+        FROM tree t JOIN pg_class tc ON tc.oid = t.relid
+       GROUP BY t.root
+    )
+    SELECT format('%I.%I.%I', kc.nspname, kc.relname, kc.attname) AS obj,
+           kc.conrelid AS relid, kc.nspname, kc.relname, kc.attname AS col, kc.attnum, kc.key_kind AS kk,
+           kc.width, kc.ord AS key_ord,
+           (SELECT string_agg(quote_ident(ka.attname), ', ' ORDER BY kn.ord)
+              FROM unnest(kc.key_nums) WITH ORDINALITY AS kn(attnum, ord)
+              JOIN pg_attribute ka ON ka.attrelid = kc.conrelid AND ka.attnum = kn.attnum) AS col_list,
+           CASE WHEN kc.relkind = 'p' THEN CASE WHEN co.counted THEN co.rows_est ELSE -1 END
+                ELSE kc.reltuples::numeric END AS est_rows,
+           co.locks AS lock_cost,
+           format_type(kc.atttypid, NULL) AS ct,
+           CASE kc.atttypid WHEN 'int2'::regtype THEN 32767::numeric
+                            WHEN 'int4'::regtype THEN 2147483647::numeric
+                            ELSE 9223372036854775807::numeric END AS tmax,
+           (SELECT ic.oid::regclass::text
+              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam
+             WHERE i.indrelid = kc.conrelid AND i.indkey[0] = kc.attnum AND am.amname = 'btree'
+               AND i.indpred IS NULL AND i.indisvalid
+             ORDER BY i.indisunique DESC, ic.relpages, ic.oid LIMIT 1) AS idx
+      FROM cand kc
+      JOIN cost co ON co.root = kc.conrelid
+     -- Riskiest first, for the per-call cap: already sampled, then the narrowest type, then the most rows.
+     ORDER BY (format('%I.%I.%I', kc.nspname, kc.relname, kc.attname) = ANY (sampled)) DESC, tmax,
+              est_rows DESC, 1
   LOOP
     object := r.obj; tbl_oid := r.relid; tbl_schema := r.nspname; tbl_name := r.relname;
     attname := r.col; key_kind := r.kk; coltype := r.ct; typmax := r.tmax; index_name := r.idx;
-    max_value := NULL; read_at := NULL; reason := NULL;
+    max_value := NULL; read_at := NULL; reason := NULL; not_counter := NULL;
     readable := has_schema_privilege(r.nspname, 'USAGE') AND has_column_privilege(r.relid, r.attnum, 'SELECT');
-    IF r.idx IS NULL THEN
+    IF r.width > 1 AND r.key_ord > 1 THEN
+      -- 0.9.1: a later column of a composite key. The key is the combination, so this column may
+      -- repeat, restart per leading value or hold a hash, and its highest value is no count of
+      -- anything. Catalog only, so it is the same whether or not p_read.
+      not_counter := format('a later column of the composite %s (%s), so its values need not rise; an id numbered this way is not watched',
+                            r.kk, r.col_list);
+    ELSIF r.idx IS NULL THEN
       reason := format('no valid btree index leads with %I, and the table is not scanned', r.col);
     ELSIF NOT readable THEN
       reason := format('this role cannot read %I.%I', r.nspname, r.relname);
+    ELSIF p_read AND r.lock_cost > budget THEN
+      reason := format('reading it would lock %s relations at once (its partitions and their indexes), over this call''s budget of %s',
+                       r.lock_cost, round(budget));
+    ELSIF p_read AND n_read >= cap THEN
+      reason := format('not read in this call: limit_runway.key_reads is %s, and keys at more risk came first', cap);
+    ELSIF p_read AND clock_timestamp() >= tb.deadline THEN
+      -- 0.10.0: past limit_runway_time_budget(), the rest are left for a later call, as past key_reads.
+      reason := format('not read in this call: limit_runway.time_budget (%s) was reached, and keys at more risk came first', tb.budget);
     ELSIF p_read THEN
+      n_read := n_read + 1;
+      top := '{}'; lowest := NULL;
       BEGIN
+        -- The four highest distinct values and the lowest: one index descent each, so a leading column
+        -- of a composite key that repeats a value a million times costs no more than a unique one.
         EXECUTE format('SELECT %I::numeric FROM %I.%I WHERE %I IS NOT NULL ORDER BY %I DESC LIMIT 1',
-                       r.col, r.nspname, r.relname, r.col, r.col) INTO max_value;
+                       r.col, r.nspname, r.relname, r.col, r.col) INTO nxt;
+        WHILE nxt IS NOT NULL AND cardinality(top) < 4 LOOP
+          top := top || nxt;
+          -- The bound is cast to the column's own type, so the comparison can use the index.
+          EXECUTE format('SELECT %I::numeric FROM %I.%I WHERE %I < $1::%s ORDER BY %I DESC LIMIT 1',
+                         r.col, r.nspname, r.relname, r.col, r.ct, r.col) INTO nxt USING nxt;
+        END LOOP;
+        EXECUTE format('SELECT %I::numeric FROM %I.%I WHERE %I IS NOT NULL ORDER BY %I LIMIT 1',
+                       r.col, r.nspname, r.relname, r.col, r.col) INTO lowest;
+        RAISE SQLSTATE 'LR901';   -- roll this block back, so its locks go now; the values read stay
+      EXCEPTION WHEN SQLSTATE 'LR901' THEN
+        max_value := top[1];
         read_at := clock_timestamp();
-      EXCEPTION WHEN lock_not_available THEN
+                WHEN lock_not_available THEN
         reason := format('%I.%I is locked', r.nspname, r.relname);
+                WHEN out_of_memory THEN
+        reason := 'the server''s lock table is full';
       END;
+      -- 0.9.1: values spread like a hash, random or time-based number. A counter's highest values lie
+      -- close together (gaps of 1, or a few where rows were deleted or inserts rolled back), or step
+      -- evenly when it counts by more than one; and its rows fill a good part of the range between
+      -- its lowest and highest value. Spread means all three gaps between the four highest distinct
+      -- values exceed 10 and are not all equal, and the table holds under one row per thousand values
+      -- of that range (or has never been counted, reltuples -1, as a partitioned parent is). One
+      -- counter jump, such as an imported row far above the rest, leaves gaps of 1 below it and is
+      -- still read as a counter.
+      IF reason IS NULL AND cardinality(top) = 4 THEN
+        gaps := ARRAY[top[1] - top[2], top[2] - top[3], top[3] - top[4]];
+        IF gaps[1] > 10 AND gaps[2] > 10 AND gaps[3] > 10
+           AND NOT (gaps[1] = gaps[2] AND gaps[2] = gaps[3])
+           AND (r.est_rows < 0 OR r.est_rows < (top[1] - lowest + 1) / 1000) THEN
+          not_counter := format('its values are spread like a hash, random or time-based number, not handed out one by one: '
+                                'the four highest are %s apart, and %s rows span %s to %s',
+                                array_to_string(gaps, ', '),
+                                CASE WHEN r.est_rows < 0 THEN 'an uncounted number of' ELSE 'about ' || round(r.est_rows)::text END,
+                                lowest, top[1]);
+        END IF;
+      END IF;
     END IF;
     RETURN NEXT;
   END LOOP;
@@ -407,10 +617,72 @@ $fn$;
 
 COMMENT ON FUNCTION public.limit_runway_keys(boolean) IS
   'Integer primary-key and unique columns with no sequence: numbered by the application. For each, the '
-  'btree index that leads with it, and, read through that index''s end, the highest value and when it '
+  'btree index that leads with it, and, read through that index''s ends, the highest value and when it '
   'was read. reason says why a key was not read: no such index (the table is never scanned), no grant, '
-  'or a lock. Partitions are covered by their parent. Shared by limit_runway_findings(), '
-  'limit_runway_sample() and limit_runway_unwatched().';
+  'or a lock. not_counter (0.9.1) says why a key is not a counter: a later column of a composite key, or '
+  'values spread like a hash or random number; such a key is neither a finding nor sampled. The leading '
+  'column of a composite key, such as a partitioned table''s (id, created_at), is read. Partitions '
+  'are covered by their parent. Shared by limit_runway_findings(), limit_runway_sample() and '
+  'limit_runway_unwatched().';
+
+-- ---------------------------------------------------------------- relation file sizes, in batches (0.9.1)
+-- pg_relation_size() for many relations at once: one statement for each batch, rolled back once its
+-- sizes are in hand, so its locks go with it. One call per relation, each in a block of its own, was
+-- 40,000 statements and subtransactions on a catalog of 20,000 never-analyzed tables with their TOAST
+-- tables. A batch is at most a quarter of this call's lock budget (see limit_runway_keys()), 500 at
+-- most. A batch that fails (a relation locked past lock_timeout, or dropped) is read one relation at a
+-- time, and a relation that still cannot be read is left out. The answer maps oid to bytes.
+CREATE FUNCTION public.limit_runway_relation_sizes(rels oid[])
+RETURNS jsonb
+LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, pg_temp
+-- 0.9.1: no JIT. Its catalog queries are estimated costly on a large catalog, and compiling them
+-- took 0.6 s each on 20,000 tables, longer than running them.
+SET jit = off
+SET lock_timeout = '1s'
+AS $fn$
+DECLARE
+  budget numeric := greatest(current_setting('max_locks_per_transaction')::numeric,
+                             current_setting('max_locks_per_transaction')::numeric
+                               * (current_setting('max_connections')::numeric
+                                  + current_setting('max_prepared_transactions')::numeric) / 10);
+  bsz    int := greatest(10, least(500, floor(budget / 4)))::int;
+  n      int := coalesce(cardinality(rels), 0);
+  i      int := 1;
+  res    jsonb := '{}';
+  part   jsonb;
+  o      oid;
+  sz     bigint;
+BEGIN
+  WHILE i <= n LOOP
+    part := NULL;
+    BEGIN
+      SELECT jsonb_object_agg(x, pg_relation_size(x, 'main')) INTO part
+        FROM unnest(rels[i:i + bsz - 1]) AS x WHERE x IS NOT NULL;
+      RAISE SQLSTATE 'LR901';
+    EXCEPTION WHEN SQLSTATE 'LR901' THEN res := res || coalesce(part, '{}');
+              WHEN lock_not_available OR undefined_table OR insufficient_privilege THEN
+      FOREACH o IN ARRAY rels[i:i + bsz - 1] LOOP
+        sz := NULL;
+        BEGIN
+          sz := pg_relation_size(o, 'main');
+          RAISE SQLSTATE 'LR901';
+        EXCEPTION WHEN SQLSTATE 'LR901' THEN
+                    IF sz IS NOT NULL THEN res := res || jsonb_build_object(o::text, sz); END IF;
+                  WHEN lock_not_available OR undefined_table OR insufficient_privilege THEN NULL;
+        END;
+      END LOOP;
+    END;
+    i := i + bsz;
+  END LOOP;
+  RETURN res;
+END
+$fn$;
+
+COMMENT ON FUNCTION public.limit_runway_relation_sizes(oid[]) IS
+  'Internal (0.9.1): the main-fork file size of each relation given, as a jsonb object from oid to '
+  'bytes, read in batches that each give their locks back at once. A relation that is gone or cannot '
+  'be read is left out. Used by limit_runway_findings() and limit_runway_sample().';
 
 -- ---------------------------------------------------------------- the minimum sampling span (0.9.0)
 -- A rate fitted to two samples two seconds apart gave a date "tomorrow" in 0.8.0, and the alerts ranked
@@ -676,6 +948,218 @@ COMMENT ON FUNCTION public.limit_runway_rate(text, text) IS
 
 REVOKE EXECUTE ON FUNCTION public.limit_runway_rate(text, text) FROM PUBLIC;
 
+-- ---------------------------------------------------------------- the time budget (0.10.0)
+-- How long limit_runway_findings() and limit_runway_keys() may spend on their optional per-relation
+-- reads (file sizes, behind-the-data reads, key reads, TOAST samples) before they leave the rest for a
+-- later call. limit_runway.time_budget, an interval, default 20 s; a value that is not an interval of
+-- zero or more falls back to the default and is returned in bad_value, rather than failing the call.
+-- Where statement_timeout is set and two thirds of it is less, two thirds of it, so the answer comes
+-- back before the timeout cancels it. The deadline counts from the start of the statement
+-- (statement_timestamp()), the clock statement_timeout uses. On a busy server with 20,000 tables, slow
+-- disks during checkpoints made 2 of 18 calls outrun a 30 s statement_timeout and lose every kind; past
+-- the deadline a call now skips only those optional reads, and says so in one row per kind skipped.
+CREATE FUNCTION public.limit_runway_time_budget(OUT budget interval, OUT deadline timestamptz, OUT bad_value text)
+LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+DECLARE
+  raw text := current_setting('limit_runway.time_budget', true);
+  st  interval;
+BEGIN
+  budget := interval '20 seconds';
+  IF raw IS NOT NULL AND btrim(raw) <> '' THEN
+    BEGIN
+      budget := raw::interval;
+      IF budget < interval '0' THEN
+        bad_value := raw; budget := interval '20 seconds';
+      END IF;
+    EXCEPTION WHEN data_exception THEN
+      bad_value := raw; budget := interval '20 seconds';
+    END;
+  END IF;
+  BEGIN
+    st := current_setting('statement_timeout')::interval;
+  EXCEPTION WHEN data_exception THEN
+    st := interval '0';
+  END;
+  IF st > interval '0' AND st * 2 / 3 < budget THEN
+    budget := st * 2 / 3;
+  END IF;
+  deadline := statement_timestamp() + budget;
+END
+$fn$;
+
+COMMENT ON FUNCTION public.limit_runway_time_budget() IS
+  'The time this statement''s optional per-relation reads may take (0.10.0): limit_runway.time_budget, '
+  'default 20 s, or two thirds of statement_timeout where that is less; the deadline it gives, counted '
+  'from the start of the statement; and bad_value, a setting that was not an interval of zero or more '
+  '(the default is used). Read by limit_runway_findings() and limit_runway_keys(). Reads settings only.';
+
+-- ---------------------------------------------------------------- the lock table (0.10.0)
+-- The shared lock table holds every lock that is not a per-backend fast-path lock: any lock stronger
+-- than ROW EXCLUSIVE, any lock past a backend's fast-path slots, advisory locks, transaction ids. It is
+-- sized at server start for max_locks_per_transaction x (MaxBackends + max_prepared_transactions) locked
+-- objects, and twice that many holders; MaxBackends is computed from settings, by the formula of each
+-- major (InitializeMaxBackends):
+--   14 to 16  max_connections + autovacuum_max_workers + 1 + max_worker_processes + max_wal_senders
+--   17        max_connections + autovacuum_max_workers + max_worker_processes + max_wal_senders + 2
+--   18, 19    max_connections + autovacuum_worker_slots + max_worker_processes + max_wal_senders + 2
+-- Both hash tables may grow past that size into the server's spare shared memory, so a lock past it can
+-- still succeed; once the spare memory is gone, any session that needs one more lock fails with "out of
+-- shared memory", whatever it was doing. The entries count is the fuller of the two tables: locked objects,
+-- or holders over two. Read from pg_locks, which any role may read and which takes no lock on a table:
+-- it holds each lock partition's LWLock for the copy, which on a full table of about 15,000 entries
+-- was measured at a few milliseconds (docs/rate.md). Predicate locks (SIReadLock) live in a table of
+-- their own and are not counted.
+CREATE FUNCTION public.limit_runway_lock_table(
+  OUT capacity  numeric,
+  OUT objects   numeric,
+  OUT holders   numeric,
+  OUT entries   numeric,
+  OUT top_pid   int,
+  OUT top_locks numeric)
+LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+DECLARE
+  v int := current_setting('server_version_num')::int;
+BEGIN
+  capacity := current_setting('max_locks_per_transaction')::numeric
+            * (current_setting('max_connections')::numeric
+               + CASE WHEN v >= 180000 THEN current_setting('autovacuum_worker_slots', true)::numeric
+                      ELSE current_setting('autovacuum_max_workers')::numeric END
+               + current_setting('max_worker_processes')::numeric
+               + current_setting('max_wal_senders')::numeric
+               + CASE WHEN v >= 170000 THEN 2 ELSE 1 END
+               + current_setting('max_prepared_transactions')::numeric);
+  WITH l AS MATERIALIZED (
+    SELECT locktype, database, relation, page, tuple, virtualxid, transactionid, classid, objid, objsubid, pid
+      FROM pg_locks WHERE NOT fastpath AND mode <> 'SIReadLock'
+  )
+  SELECT (SELECT count(*) FROM (SELECT DISTINCT locktype, database, relation, page, tuple, virtualxid,
+                                                transactionid, classid, objid, objsubid FROM l) d),
+         (SELECT count(*) FROM l),
+         t.pid, t.n
+    INTO objects, holders, top_pid, top_locks
+    FROM (SELECT pid, count(*)::numeric AS n FROM l WHERE pid IS NOT NULL
+           GROUP BY pid ORDER BY 2 DESC, 1 LIMIT 1) t
+    RIGHT JOIN (SELECT 1) one ON true;
+  entries := greatest(objects, ceil(holders / 2.0));
+END
+$fn$;
+
+COMMENT ON FUNCTION public.limit_runway_lock_table() IS
+  'The shared lock table now: its size from the settings (max_locks_per_transaction x (MaxBackends + '
+  'max_prepared_transactions), MaxBackends by the formula of this major), the locked objects and holders '
+  'in it (pg_locks rows that are not fast-path and not SIReadLock), entries (the fuller of objects '
+  'and holders over two, since the holder table is twice the size), and the process holding the most. '
+  'Reads pg_locks only, which any role may read; takes no table lock.';
+
+-- ---------------------------------------------------------------- the NOTIFY queue (0.10.0)
+-- NOTIFY messages wait in one queue for the whole server until every listening session has read past
+-- them. It holds max_notify_queue_pages pages on 17 and later (default 1048576, 8 GB at 8 kB pages) and
+-- 1048576 pages before 17, where the size is fixed. pg_notification_queue_usage() gives the share used,
+-- needs no privilege and takes no table lock. Full, every transaction that has sent a NOTIFY fails at
+-- COMMIT with "too many notifications in the NOTIFY queue".
+CREATE FUNCTION public.limit_runway_notify_queue(OUT used numeric, OUT max_pages numeric, OUT pages numeric)
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT u, m, round(u * m)
+    FROM (SELECT pg_notification_queue_usage()::numeric AS u,
+                 CASE WHEN current_setting('server_version_num')::int >= 170000
+                      THEN current_setting('max_notify_queue_pages', true)::numeric
+                      ELSE 1048576 END AS m) q
+$$;
+
+COMMENT ON FUNCTION public.limit_runway_notify_queue() IS
+  'The server-wide NOTIFY queue now: the share used (pg_notification_queue_usage()), its size in pages '
+  '(max_notify_queue_pages on 17 and later, 1048576 before) and the pages in use. No privilege needed; '
+  'no table lock.';
+
+-- ---------------------------------------------------------------- TOAST value IDs (0.10.0)
+-- Every value a table stores out of line gets an ID that is unique within its TOAST table, an OID: about
+-- 4 billion per TOAST table, whatever the table's size. New IDs come from the server-wide OID counter,
+-- and an ID already in the TOAST table is skipped by looking it up in its index, so inserts slow down as
+-- the table fills, and the server logs "still searching for an unused OID" past a million tries.
+-- The number of values is estimated, never counted: a count reads the whole TOAST table. The chunk count
+-- comes from the TOAST table's reltuples, which VACUUM keeps (ANALYZE of the parent does not touch it),
+-- or, where it was never vacuumed, from its file size at four chunks a block, a rough figure (a block
+-- holds four full chunks, and more when values end in short ones: 4.5 measured with values of two and
+-- four chunks). A value is one chunk or more, so the chunk count is the most there can be. Reading the
+-- TOAST table needs SELECT on it and USAGE on pg_toast: superuser or pg_read_all_data; measured on 14
+-- to 19, the owner of the table is refused the pg_toast schema. Where this role can read the TOAST table and
+-- p_sample is true, a sample of 100 blocks (ten runs of ten blocks spread evenly over the table, each
+-- read by a TID range scan, so a call and the sampler read the same blocks; TABLESAMPLE is refused on a
+-- TOAST table) gives the share of chunks that start a value (chunk_seq = 0), and the estimate is the
+-- chunk count times that share. The sample takes ACCESS SHARE on the TOAST table under lock_timeout and
+-- gives it back at once.
+CREATE FUNCTION public.limit_runway_toast_values(p_table regclass, p_sample boolean DEFAULT true,
+                                                       OUT chunks numeric, OUT est_values numeric, OUT how text)
+LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, pg_temp
+SET lock_timeout = '1s'
+AS $fn$
+DECLARE
+  t       oid;
+  tup     real;
+  pages   numeric;
+  bs      numeric := current_setting('block_size')::numeric;
+  first   numeric;
+  seen    numeric;
+  f1      numeric;
+  s1      numeric;
+BEGIN
+  SELECT c.reltoastrelid, tc.reltuples, tc.relpages INTO t, tup, pages
+    FROM pg_class c JOIN pg_class tc ON tc.oid = c.reltoastrelid WHERE c.oid = p_table;
+  IF t IS NULL THEN RETURN; END IF;
+  IF tup >= 0 THEN
+    chunks := tup; how := 'chunks from reltuples';
+  ELSE
+    BEGIN
+      pages := pg_relation_size(t, 'main') / bs;
+      RAISE SQLSTATE 'LR901';
+    EXCEPTION WHEN SQLSTATE 'LR901' THEN NULL;
+              WHEN undefined_table OR insufficient_privilege OR lock_not_available THEN RETURN;
+    END;
+    chunks := pages * 4; how := 'chunks from the file size, four a block: never vacuumed';
+  END IF;
+  est_values := chunks;
+  IF chunks = 0 THEN how := how || '; no value stored out of line'; RETURN; END IF;
+  IF p_sample AND (has_table_privilege(t, 'SELECT') AND has_schema_privilege('pg_toast', 'USAGE')) THEN
+    -- TABLESAMPLE is refused on a TOAST table, so the sample is ten runs of ten blocks, evenly spread,
+    -- each read by a TID range scan (14 and later), never a full scan.
+    BEGIN
+      pages := coalesce(nullif(pages, 0), (pg_relation_size(t, 'main') / bs));
+      first := 0; seen := 0;
+      FOR i IN 0..9 LOOP
+        EXECUTE format('SELECT count(*) FILTER (WHERE chunk_seq = 0), count(*) FROM %s WHERE ctid >= %L::tid AND ctid < %L::tid',
+                       t::regclass, format('(%s,0)', floor(pages * i / 10)), format('(%s,0)', floor(pages * i / 10) + 10))
+           INTO f1, s1;
+        first := first + f1; seen := seen + s1;
+      END LOOP;
+      RAISE SQLSTATE 'LR901';
+    EXCEPTION WHEN SQLSTATE 'LR901' THEN NULL;
+              WHEN lock_not_available OR insufficient_privilege THEN first := NULL; seen := NULL;
+    END;
+    IF seen >= 20 THEN
+      est_values := round(chunks * first / seen);
+      how := how || format('; values estimated from a sample of %s chunks, %s of them the first of a value', seen, first);
+      RETURN;
+    END IF;
+  END IF;
+  how := how || '; values counted as one a chunk, the most there can be'
+             || CASE WHEN p_sample AND NOT (has_table_privilege(t, 'SELECT') AND has_schema_privilege('pg_toast', 'USAGE')) THEN ': this role cannot read the TOAST table to sample it' ELSE '' END;
+END
+$fn$;
+
+COMMENT ON FUNCTION public.limit_runway_toast_values(regclass, boolean) IS
+  'An estimate of the values a table stores out of line, each holding one of its TOAST table''s about 4 '
+  'billion value IDs: the chunk count (reltuples of the TOAST table, or its file size at four chunks a '
+  'block where never vacuumed) times the share of chunks that start a value in a sample of about 100 '
+  'blocks, where p_sample is true and this role can read the TOAST table; otherwise the chunk count, '
+  'the most there can be. how says which. Never counts: a count reads the whole TOAST table.';
+
 -- The order (docs/ranking.md): 1 failing now, 2 a date, 3 no rate yet or not moving (by share used),
 -- 4 peaks, 5 not established. Class 2 holds fixed dates (a password's expiry, a partition's last bound)
 -- and, since 0.2, projected ones, on one timeline.
@@ -711,6 +1195,9 @@ RETURNS TABLE (
 LANGUAGE plpgsql STABLE
 -- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
 SET search_path = pg_catalog, pg_temp
+-- 0.9.1: no JIT. Its catalog queries are estimated costly on a large catalog, and compiling them
+-- took 0.6 s each on 20,000 tables, longer than running them.
+SET jit = off
 -- A monitor never waits behind a lock: a probe that cannot get one in time becomes "not established".
 SET lock_timeout = '1s'
 AS $fn$
@@ -739,6 +1226,15 @@ DECLARE
   lock_reset timestamptz;
   unread     text[] := '{}';
   noseq      text[] := '{}';
+  -- 0.9.1: behind-the-data reads, bounded per call by limit_runway.data_reads.
+  d_idx      oid;
+  d_cap      int;
+  d_reads    int := 0;
+  d_skip     int := 0;
+  d_names    text[] := '{}';
+  raw        text;
+  szmap      jsonb;
+  idxmap     jsonb;
   -- 0.2: rates, where the caller can read the samples. Without SELECT on the history every rate is
   -- unknown, and one row says so rather than every row quietly saying "no rate yet".
   can_hist   boolean := has_table_privilege('public.limit_runway_history', 'SELECT');
@@ -762,7 +1258,26 @@ DECLARE
   kr         record;
   bs         numeric := current_setting('block_size')::numeric;
   relmax     numeric;
+  -- 0.9.1: keys left for a later call by limit_runway.key_reads, reported as one row.
+  k_skip     int := 0;
+  k_names    text[] := '{}';
+  k_why      text;
+  -- 0.10.0: the lock table, the NOTIFY queue and one TOAST estimate.
+  lt         record;
+  nq         record;
+  tv         record;
+  hr         record;
+  nh         int;
+  -- 0.10.0: the time budget, and what was left unread when it ran out.
+  tb         record;
+  rels       oid[];
+  ri         int;
+  s_skip     int := 0;
+  d_time     boolean := false;
+  tv_skip    int := 0;
+  tv_names   text[] := '{}';
 BEGIN
+  SELECT * INTO tb FROM public.limit_runway_time_budget();
   -- limit_runway.peak_window is read once. A value that is not a positive interval does not fail the
   -- whole call: the default is used and every connection row says so (audit LR-4).
   BEGIN
@@ -779,6 +1294,53 @@ BEGIN
   -- (s1), so a sequence can stand past the column's maximum: that is "exhausted", never a negative count.
   -- A sequence behind its data (s12) collides on the next default id: a state with a fix to run by hand,
   -- detected only through an index whose leading column is the column, never a scan.
+  -- 0.9.1: one statement per sequence whose table is not empty, and at most limit_runway.data_reads
+  -- (default 5000) of them per call. A table whose file is 0 bytes has no key the sequence could
+  -- collide with, and costs no read: a busy catalog of 20,000 empty serial tables took 6 s of reads
+  -- with no load, 9 s with pgbench running. A table that has been analyzed is read whatever its size.
+  -- Sequences past the cap are one not-established row, as keys past limit_runway.key_reads are.
+  raw := current_setting('limit_runway.data_reads', true);
+  d_cap := CASE WHEN raw ~ '^\s*[0-9]{1,9}\s*$' AND raw::int > 0 THEN raw::int ELSE 5000 END;
+  -- The file sizes the relation-size check below needs, read here once, in batches: a table found
+  -- empty here (0 bytes) needs no behind-the-data read either. A relation that has never been
+  -- vacuumed or analyzed is read whatever its relpages say, except a TOAST table whose table is empty:
+  -- with no rows, nothing points into it (a TRUNCATE empties both, and a VACUUM that shrinks the table
+  -- also counts the TOAST table). On 20,000 never-analyzed tables that is half the reads.
+  -- 0.10.0: 500 relations at a time, and none once the time budget is spent: those left are one
+  -- not-established row under relation size, and a table with no size here is read for its data as if
+  -- it were not empty.
+  szmap := '{}';
+  rels := ARRAY(SELECT c.oid FROM pg_class c
+                 WHERE c.relkind IN ('r', 'm', 'i') AND c.relpersistence <> 't'
+                   AND (c.relpages::numeric >= 4294967295::numeric / 100 OR c.reltuples < 0));
+  ri := 1;
+  WHILE ri <= coalesce(cardinality(rels), 0) LOOP
+    IF clock_timestamp() >= tb.deadline THEN s_skip := s_skip + cardinality(rels) - ri + 1; EXIT; END IF;
+    szmap := szmap || public.limit_runway_relation_sizes(rels[ri:ri + 499]);
+    ri := ri + 500;
+  END LOOP;
+  rels := ARRAY(SELECT c.oid FROM pg_class c JOIN pg_class o ON o.reltoastrelid = c.oid
+                 WHERE c.relkind = 't' AND c.relpersistence <> 't'
+                   AND (c.relpages::numeric >= 4294967295::numeric / 100 OR c.reltuples < 0)
+                   AND coalesce((szmap ->> o.oid::text)::numeric, 1) > 0);
+  ri := 1;
+  WHILE ri <= coalesce(cardinality(rels), 0) LOOP
+    IF clock_timestamp() >= tb.deadline THEN s_skip := s_skip + cardinality(rels) - ri + 1; EXIT; END IF;
+    szmap := szmap || public.limit_runway_relation_sizes(rels[ri:ri + 499]);
+    ri := ri + 500;
+  END LOOP;
+  -- The index each owned sequence's column would be read through, in one catalog query, rather than
+  -- a query per sequence.
+  SELECT coalesce(jsonb_object_agg(d.refobjid::text || ':' || d.refobjsubid, ix.oid), '{}') INTO idxmap
+    FROM pg_depend d
+    JOIN pg_class sq ON sq.oid = d.objid AND sq.relkind = 'S'
+    CROSS JOIN LATERAL (
+      SELECT ic.oid FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam
+       WHERE i.indrelid = d.refobjid AND i.indkey[0] = d.refobjsubid AND am.amname = 'btree'
+         AND i.indpred IS NULL AND i.indisvalid
+       ORDER BY i.indisunique DESC, ic.oid LIMIT 1) ix
+   WHERE d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass
+     AND d.deptype IN ('a', 'i') AND d.refobjsubid > 0;
   FOR r IN SELECT * FROM public.limit_runway_sequences()
   LOOP
     th := '{}'; un := '{}';
@@ -805,25 +1367,39 @@ BEGIN
     -- sequence is heading for: the highest key for an ascending sequence, the lowest for a descending one.
     data_at := NULL; taken := NULL;
     IF r.attname IS NOT NULL THEN
-      IF EXISTS (SELECT 1 FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
-                   JOIN pg_am am ON am.oid = ic.relam
-                  WHERE i.indrelid = r.tbl_oid AND i.indkey[0] = r.attnum AND am.amname = 'btree'
-                    AND i.indpred IS NULL AND i.indisvalid) THEN
-        IF has_table_privilege(r.tbl_oid, 'SELECT') AND has_schema_privilege(r.tbl_schema, 'USAGE') THEN
-          -- The index's end entry: ORDER BY ... LIMIT 1 reads one leaf page, however large the table, and
-          -- whether the next value is already taken is one more index lookup.
-          BEGIN
-            EXECUTE format('SELECT %I::numeric FROM %I.%I WHERE %I IS NOT NULL ORDER BY %I %s LIMIT 1',
-                           r.attname, r.tbl_schema, r.tbl_name, r.attname, r.attname,
-                           CASE WHEN r.inc > 0 THEN 'DESC' ELSE 'ASC' END) INTO data_at;
-            EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I WHERE %I = $1)', r.tbl_schema, r.tbl_name, r.attname)
-               INTO taken USING nv;
-          EXCEPTION WHEN lock_not_available THEN
-            un := un || format('whether the sequence is behind the data is not established: %I.%I is locked', r.tbl_schema, r.tbl_name);
-          END;
-        ELSE
+      d_idx := (idxmap ->> (r.tbl_oid::text || ':' || r.attnum))::oid;
+      IF d_idx IS NOT NULL THEN
+        IF NOT (has_table_privilege(r.tbl_oid, 'SELECT') AND has_schema_privilege(r.tbl_schema, 'USAGE')) THEN
           un := un || format('whether the sequence is behind the data is not established: this role cannot read %I.%I', r.tbl_schema, r.tbl_name);
           unread := unread || object;
+        ELSIF d_reads >= d_cap OR d_time OR clock_timestamp() >= tb.deadline THEN
+          IF d_reads < d_cap THEN d_time := true; END IF;   -- 0.10.0: the time budget ran out first
+          d_skip := d_skip + 1;
+          IF d_skip <= 5 THEN d_names := d_names || object; END IF;
+          un := un || CASE WHEN d_time
+                        THEN format('whether the sequence is behind the data is not established: not read in this call, limit_runway.time_budget (%s) was reached', tb.budget)
+                        ELSE format('whether the sequence is behind the data is not established: not read in this call, limit_runway.data_reads is %s', d_cap) END;
+        ELSE
+          -- The index's end entry: ORDER BY ... LIMIT 1 reads one leaf page, however large the table, and
+          -- whether the next value is already taken is one more index lookup. 0.9.1: both in one statement,
+          -- so one plan per sequence instead of two; on 20,000 serial tables that is 20,000 plans fewer.
+          BEGIN
+            IF coalesce((szmap ->> r.tbl_oid::text)::numeric, 1) > 0 THEN
+              d_reads := d_reads + 1;
+              EXECUTE format('SELECT (SELECT %I::numeric FROM %I.%I WHERE %I IS NOT NULL ORDER BY %I %s LIMIT 1), '
+                             'EXISTS (SELECT 1 FROM %I.%I WHERE %I = $1)',
+                             r.attname, r.tbl_schema, r.tbl_name, r.attname, r.attname,
+                             CASE WHEN r.inc > 0 THEN 'DESC' ELSE 'ASC' END,
+                             r.tbl_schema, r.tbl_name, r.attname) INTO data_at, taken USING nv;
+            ELSE
+              taken := false;   -- the table is 0 bytes: no row, so nothing the sequence could collide with
+            END IF;
+            RAISE SQLSTATE 'LR901';   -- 0.9.1: roll this block back, so its locks go now; the values read stay
+          EXCEPTION WHEN SQLSTATE 'LR901' THEN NULL;
+                    WHEN lock_not_available THEN
+            un := un || format('whether the sequence is behind the data is not established: %I.%I is locked', r.tbl_schema, r.tbl_name);
+                    WHEN undefined_table THEN NULL;   -- the index dropped since the catalog read
+          END;
         END IF;
       ELSE
         un := un || format('whether the sequence is behind the data is not established: no btree index leads with %I, and the table is not scanned', r.attname);
@@ -916,6 +1492,19 @@ BEGIN
       rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     END IF;
   END LOOP;
+  IF d_skip > 0 THEN
+    kind := 'sequence'; object := 'sequences not read against their data';
+    rank_class := 5; state := 'not established'; current_value := NULL; limit_value := NULL;
+    used_fraction := NULL; until_date := NULL; from_date := NULL; "then" := '{}';
+    detail := format('not checked: whether %s sequence(s) are behind their data was not read in this call (%s; their own limits are reported as usual), among them %s',
+                     d_skip,
+                     CASE WHEN d_time THEN format('limit_runway.time_budget (%s) was reached%s', tb.budget,
+                                                  CASE WHEN tb.bad_value IS NOT NULL THEN format(', the default, as %L is not an interval of zero or more', tb.bad_value) ELSE '' END)
+                          ELSE format('limit_runway.data_reads is %s', d_cap) END,
+                     array_to_string(d_names, ', '));
+    unknowns := ARRAY[detail]; via := 'not read';
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := now(); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END IF;
   -- One row for all the sequences, and one for all the columns, the role cannot read, rather than one
   -- each: each is one gap, in the grants.
   IF cardinality(noseq) > 0 THEN
@@ -998,10 +1587,23 @@ BEGIN
   -- leads with it (limit_runway_keys()), against its type's maximum. Reported by the sequence rule:
   -- from min_used, or from the sampling threshold when a date falls inside the window. A key that could
   -- not be read is never skipped: it gets its own not-established row naming why, one per key, so a
-  -- reader can tell "not checked" from "fine".
-  FOR kr IN SELECT * FROM public.limit_runway_keys(true)
+  -- reader can tell "not checked" from "fine". A key that is no counter (0.9.1: part of a composite
+  -- key, or values spread like a hash) is not a finding; limit_runway_unwatched() names it and why.
+  -- 0.9.1: keys() releases each key's locks once it is read and reads at most limit_runway.key_reads
+  -- keys, riskiest first. Those left over are one not-established row, not one row each, so a server
+  -- with 20,000 tables gets one line saying how many were not read and how to read more. Should keys()
+  -- still fail (the lock table full because of other sessions), that is one row too, and every other
+  -- kind is still reported.
+  BEGIN
+  FOR kr IN SELECT * FROM public.limit_runway_keys(true) WHERE not_counter IS NULL
   LOOP
     kind := 'key'; object := kr.object; from_date := NULL; until_date := NULL; unknowns := '{}';
+    IF kr.reason LIKE 'not read in this call:%' THEN
+      k_skip := k_skip + 1;
+      IF k_skip <= 5 THEN k_names := k_names || kr.object; END IF;
+      k_why := kr.reason;
+      CONTINUE;
+    END IF;
     IF kr.reason IS NOT NULL THEN
       rank_class := 5; state := 'not established';
       current_value := NULL; limit_value := kr.typmax; used_fraction := NULL; "then" := '{}';
@@ -1040,6 +1642,19 @@ BEGIN
       obs := NULL; via := NULL;
     END IF;
   END LOOP;
+  EXCEPTION WHEN out_of_memory OR lock_not_available THEN
+    k_skip := -1; k_why := SQLERRM;
+  END;
+  IF k_skip <> 0 THEN
+    kind := 'key'; object := 'keys not read'; rank_class := 5; state := 'not established';
+    current_value := NULL; limit_value := NULL; used_fraction := NULL; from_date := NULL; until_date := NULL; "then" := '{}';
+    detail := CASE WHEN k_skip > 0
+                THEN format('not checked: %s keys numbered by the application were not read (%s), among them %s',
+                            k_skip, k_why, array_to_string(k_names, ', '))
+                ELSE format('not checked: the keys numbered by the application could not be read: %s', k_why) END;
+    unknowns := ARRAY[detail]; via := 'not read';
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := now(); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END IF;
 
   -- ---------------------------------------------------------------- transaction IDs and MultiXacts
   -- s5: read without assigning an xid. A forced vacuum need not lower the age, so the finding says so
@@ -1122,6 +1737,9 @@ BEGIN
   -- ---------------------------------------------------------------- time-range partitions
   -- s7, s11. A fixed boundary, no rate. Non-time keys are skipped. A DEFAULT partition is not a safety
   -- net: past the bound, rows go there silently, and then block creating the partition they belong in.
+  -- 0.9.1: bounds are deparsed with no relation (0). pg_get_expr(relpartbound, partition) opened every
+  -- partition and held its lock to the end of the call: 20,000 partitions would fill the lock table
+  -- as 0.9.0's key reads did. A bound is constants only, so it needs no column names.
   FOR r IN
     SELECT p.partrelid, n.nspname, c.relname, a.atttypid,
            -- 0.4: both bounds of the partition with the greatest upper bound, read from ONE partition
@@ -1131,18 +1749,18 @@ BEGIN
            -- command, which is the "runnable or not there at all" rule applied, not a placeholder.
            pb.last_bound, pb.last_from,
            (SELECT pc.oid FROM pg_inherits i JOIN pg_class pc ON pc.oid = i.inhrelid
-             WHERE i.inhparent = p.partrelid AND pg_get_expr(pc.relpartbound, pc.oid) = 'DEFAULT') AS default_oid,
-           (SELECT bool_or(pg_get_expr(pc.relpartbound, pc.oid) LIKE '%TO (MAXVALUE)')
+             WHERE i.inhparent = p.partrelid AND pg_get_expr(pc.relpartbound, 0) = 'DEFAULT') AS default_oid,
+           (SELECT bool_or(pg_get_expr(pc.relpartbound, 0) LIKE '%TO (MAXVALUE)')
               FROM pg_inherits i JOIN pg_class pc ON pc.oid = i.inhrelid WHERE i.inhparent = p.partrelid) AS open_ended
       FROM pg_partitioned_table p JOIN pg_class c ON c.oid = p.partrelid JOIN pg_namespace n ON n.oid = c.relnamespace
       JOIN pg_attribute a ON a.attrelid = p.partrelid AND a.attnum = p.partattrs[0]
       LEFT JOIN LATERAL (
-        SELECT (regexp_match(pg_get_expr(pc.relpartbound, pc.oid), 'TO \(''([^'']+)''\)'))[1]::timestamptz   AS last_bound,
-               (regexp_match(pg_get_expr(pc.relpartbound, pc.oid), 'FROM \(''([^'']+)''\)'))[1]::timestamptz AS last_from
+        SELECT (regexp_match(pg_get_expr(pc.relpartbound, 0), 'TO \(''([^'']+)''\)'))[1]::timestamptz   AS last_bound,
+               (regexp_match(pg_get_expr(pc.relpartbound, 0), 'FROM \(''([^'']+)''\)'))[1]::timestamptz AS last_from
           FROM pg_inherits i JOIN pg_class pc ON pc.oid = i.inhrelid
          WHERE i.inhparent = p.partrelid
-           AND pg_get_expr(pc.relpartbound, pc.oid) <> 'DEFAULT'
-           AND pg_get_expr(pc.relpartbound, pc.oid) NOT LIKE '%MAXVALUE%'
+           AND pg_get_expr(pc.relpartbound, 0) <> 'DEFAULT'
+           AND pg_get_expr(pc.relpartbound, 0) NOT LIKE '%MAXVALUE%'
          ORDER BY 1 DESC
          LIMIT 1
       ) pb ON true
@@ -1171,10 +1789,12 @@ BEGIN
       IF has_table_privilege(r.default_oid, 'SELECT') AND has_schema_privilege(r.nspname, 'USAGE') THEN
         BEGIN
           EXECUTE format('SELECT EXISTS (SELECT 1 FROM %s)', r.default_oid::regclass) INTO hasrows;
+          RAISE SQLSTATE 'LR901';   -- 0.9.1: roll this block back, so its locks go now; the values read stay
+        EXCEPTION WHEN SQLSTATE 'LR901' THEN
           IF hasrows THEN
             "then" := ARRAY[format('the DEFAULT %s holds rows past the last bound: the partition for their range cannot be created until they are moved', r.default_oid::regclass)];
           END IF;
-        EXCEPTION WHEN lock_not_available THEN
+                  WHEN lock_not_available THEN
           unknowns := ARRAY[format('whether the DEFAULT %s holds rows is not established: it is locked', r.default_oid::regclass)];
         END;
       ELSE
@@ -1191,23 +1811,22 @@ BEGIN
   -- which reads no table data and needs no grant on it. It is called only where pg_class.relpages
   -- already says at least 1% of the limit, or the relation has never been vacuumed or analyzed
   -- (reltuples < 0), so a database of many small tables costs no file system calls for them.
+  -- 0.9.1: the owner of a TOAST table and the table of an index are looked up only for a relation that
+  -- is reported. 0.9.0 looked them up in this query for every candidate, and pg_class has no index on
+  -- reltoastrelid, so each lookup read all of pg_class: on 20,000 never-analyzed tables with a TOAST
+  -- table each, 40,000 candidates times 120,000 rows, and the call outran a 30 s statement_timeout.
+  -- 0.9.1: the sizes were read in batches before the sequences (szmap); a relation dropped since the
+  -- catalog read, locked past lock_timeout, or a TOAST table of an empty table has no size here and
+  -- is passed over.
   relmax := (4294967295::numeric) * bs;
   FOR r IN
-    SELECT c.oid, n.nspname, c.relname, c.relkind,
-           (SELECT format('%I.%I', tn.nspname, t.relname) FROM pg_class t JOIN pg_namespace tn ON tn.oid = t.relnamespace
-             WHERE t.reltoastrelid = c.oid) AS toast_of,
-           (SELECT format('%I.%I', inn.nspname, it.relname) FROM pg_index i JOIN pg_class it ON it.oid = i.indrelid
-              JOIN pg_namespace inn ON inn.oid = it.relnamespace WHERE i.indexrelid = c.oid) AS index_of
+    SELECT c.oid, n.nspname, c.relname, c.relkind
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE c.relkind IN ('r', 'm', 't', 'i')
        AND c.relpersistence <> 't'
        AND (c.relpages::numeric * bs >= relmax / 100 OR c.reltuples < 0)
   LOOP
-    BEGIN
-      cur := pg_relation_size(r.oid, 'main');
-    EXCEPTION WHEN undefined_table OR insufficient_privilege THEN
-      CONTINUE;   -- dropped since the catalog read, or a server that restricts the call
-    END;
+    cur := (szmap ->> r.oid::text)::numeric;
     CONTINUE WHEN cur IS NULL;
     frac := cur / relmax;
     kind := 'relation size'; object := format('%I.%I', r.nspname, r.relname);
@@ -1232,8 +1851,14 @@ BEGIN
                      CASE r.relkind WHEN 'i' THEN 'index' WHEN 'm' THEN 'materialized view'
                                     WHEN 't' THEN 'TOAST table' ELSE 'table' END,
                      object, cur, relmax, pg_size_pretty(cur))
-              || CASE WHEN r.toast_of IS NOT NULL THEN format(', the TOAST table of %s', r.toast_of)
-                      WHEN r.index_of IS NOT NULL THEN format(', on %s', r.index_of) ELSE '' END;
+              || coalesce(CASE r.relkind
+                   WHEN 't' THEN (SELECT format(', the TOAST table of %I.%I', tn.nspname, t.relname)
+                                    FROM pg_class t JOIN pg_namespace tn ON tn.oid = t.relnamespace
+                                   WHERE t.reltoastrelid = r.oid)
+                   WHEN 'i' THEN (SELECT format(', on %I.%I', inn.nspname, it.relname)
+                                    FROM pg_index i JOIN pg_class it ON it.oid = i.indrelid
+                                    JOIN pg_namespace inn ON inn.oid = it.relnamespace WHERE i.indexrelid = r.oid)
+                 END, '');
     IF rank_class = 3 AND can_hist THEN
       SELECT * INTO pj FROM public.limit_runway_project('relation size', object, 'is full');
       IF FOUND THEN
@@ -1243,6 +1868,16 @@ BEGIN
     END IF;
     rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
   END LOOP;
+  -- 0.10.0: the relations whose file size was left unread when the time budget ran out, as one row.
+  IF s_skip > 0 THEN
+    kind := 'relation size'; object := 'relations not sized';
+    rank_class := 5; state := 'not established'; current_value := NULL; limit_value := NULL;
+    used_fraction := NULL; until_date := NULL; from_date := NULL; "then" := '{}';
+    detail := format('not checked: the file sizes of %s relation(s) were not read in this call, as limit_runway.time_budget (%s) was reached%s; each other kind is reported as usual',
+                     s_skip, tb.budget, CASE WHEN tb.bad_value IS NOT NULL THEN format(', the default, as %L is not an interval of zero or more', tb.bad_value) ELSE '' END);
+    unknowns := ARRAY[detail]; via := 'not read';
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := now(); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END IF;
 
   -- ---------------------------------------------------------------- replication slots
   -- s8. With max_slot_wal_keep_size set, invalidation is the limit; unset, the disk is, which this
@@ -1456,6 +2091,224 @@ BEGIN
     rank_label := CASE WHEN rank_class = 1 THEN lbl[1] ELSE 'in use' END; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
   END LOOP;
 
+  -- ---------------------------------------------------------------- the lock table (0.10.0)
+  -- PostgreSQL 14 to 19. When the shared lock table (and, before 19, the spare shared memory) is used
+  -- up, any session that needs one more lock fails with "out of shared memory", whatever it was doing,
+  -- and so does every new connection: measured on 14 to 19, psql could not even connect (s28). This
+  -- call cannot run at that moment, so the moment is seen through the minute sampler: the peak over
+  -- limit_runway.peak_window, as for connections, or the count now where there are no samples. Read from pg_locks, never a table (limit_runway_lock_table()). The share is
+  -- against the size the server reserved at start; a count past it is still possible, in spare shared
+  -- memory, so that is reported as past its size rather than as full.
+  SELECT * INTO lt FROM public.limit_runway_lock_table();
+  pk := NULL; pk_at := NULL;
+  IF can_hist THEN
+    SELECT h.position, h.sampled_at INTO pk, pk_at FROM public.limit_runway_history h
+     WHERE h.kind = 'lock table' AND h.object = 'server' AND h.sampled_at >= now() - peak_win
+     ORDER BY h.position DESC, h.sampled_at DESC LIMIT 1;
+  END IF;
+  pk_now := pk IS NULL OR lt.entries >= pk;
+  cur := CASE WHEN pk_now THEN lt.entries ELSE pk END;
+  IF lt.capacity > 0 AND least(cur, lt.capacity) / lt.capacity >= min_used THEN
+    kind := 'lock table'; object := 'server'; current_value := cur; limit_value := lt.capacity;
+    used_fraction := round(least(cur, lt.capacity) / lt.capacity, 4); until_date := NULL; from_date := NULL; unknowns := '{}';
+    th := ARRAY[format('the size is max_locks_per_transaction (%s) x the %s server processes and prepared transactions it is reserved for; raising it needs a restart, and every standby must be set at least as high',
+                       current_setting('max_locks_per_transaction'), round(lt.capacity / current_setting('max_locks_per_transaction')::numeric))];
+    IF lt.top_pid IS NOT NULL THEN
+      th := th || format('process %s holds %s of the %s entries now%s', lt.top_pid, lt.top_locks, lt.holders,
+                         coalesce((SELECT format(' (%s, %s, %s)', a.usename, coalesce(quote_literal(nullif(a.application_name, '')), 'no application_name'), a.state)
+                                     FROM pg_stat_activity a WHERE a.pid = lt.top_pid AND a.usename IS NOT NULL), ''));
+    END IF;
+    IF lt.entries >= lt.capacity AND current_setting('server_version_num')::int >= 190000 THEN
+      -- 19 allocates every shared hash table in full at start and never grows one (shmem_hash.c), so
+      -- the size is the limit: measured on 19.0, the lock after max_locks_per_transaction x
+      -- (MaxBackends + max_prepared_transactions) failed, and so did every new connection.
+      rank_class := 1; state := 'full';
+      detail := format('%s of %s entries in the shared lock table now: full; any session that needs one more lock, and every new connection, fails with "out of shared memory"',
+                       lt.entries, lt.capacity);
+    ELSIF lt.entries >= lt.capacity THEN
+      -- 14 to 18 let the table grow into the server's spare shared memory. Measured at default settings,
+      -- the failure came at 1.65 (14 to 17) to 1.71 (18) times the reserved size, but the spare memory
+      -- is shared with everything else that grows, so no fixed point can be promised.
+      rank_class := 1; state := 'past its size';
+      detail := format('%s of %s entries in the shared lock table now: past the size reserved at start, in spare shared memory; when that runs out, any session that needs one more lock, and every new connection, fails with "out of shared memory"',
+                       lt.entries, lt.capacity);
+    ELSIF pk IS NULL THEN
+      rank_class := 4; state := 'current, not a peak';
+      detail := format('%s of %s entries in the shared lock table in use now', lt.entries, lt.capacity);
+      th := th || 'no lock table samples in the peak window: schedule limit_runway_sample_connections() every minute to report the peak rather than the count now'::text;
+    ELSE
+      rank_class := 4; state := 'peak';
+      obs := CASE WHEN pk_now THEN now() ELSE pk_at END;
+      detail := format('%s of %s entries in the shared lock table at the peak over the last %s (%s), %s now',
+                       cur, lt.capacity, peak_win, CASE WHEN pk_now THEN 'now' ELSE to_char(pk_at, 'YYYY-MM-DD HH24:MI') END, lt.entries);
+      IF cur >= lt.capacity THEN
+        detail := detail || CASE WHEN current_setting('server_version_num')::int >= 190000
+                                 THEN ': full at the peak, when new locks and new connections failed'
+                                 ELSE ': past the size reserved at start at the peak' END;
+      END IF;
+    END IF;
+    "then" := th;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END IF;
+
+  -- ---------------------------------------------------------------- the NOTIFY queue (0.10.0)
+  -- One queue for the server. A listening session that does not read, most often one left idle in a
+  -- transaction, holds every message after its position, and once the queue is full every transaction
+  -- that sent a NOTIFY fails at COMMIT (s29). The peak from the minute sampler, or the share now.
+  -- No view shows which sessions LISTEN, or how far each has read; the server knows, and names the
+  -- furthest-behind process in a WARNING to the session that sends a NOTIFY once the queue is half full.
+  -- What pg_stat_activity does show, measured on 14 to 19, is the two ways a listener holds the queue:
+  --   left idle in a transaction: state 'idle in transaction', and messages wait until it ends;
+  --   its client not reading: the backend is delivering messages and blocks on the socket, so it reads
+  --     state 'idle' with wait_event ClientWrite, a transaction open and backend_xmin set, which no
+  --     ordinary idle session shows. That one is named as the holder;
+  -- an idle-in-transaction session is named as a candidate only, since whether it listens is not
+  -- visible. Reading other sessions' state needs pg_read_all_stats; without it the row says so.
+  SELECT * INTO nq FROM public.limit_runway_notify_queue();
+  pk := NULL; pk_at := NULL;
+  IF can_hist THEN
+    SELECT h.position, h.sampled_at INTO pk, pk_at FROM public.limit_runway_history h
+     WHERE h.kind = 'notify queue' AND h.object = 'server' AND h.sampled_at >= now() - peak_win
+     ORDER BY h.position DESC, h.sampled_at DESC LIMIT 1;
+  END IF;
+  pk_now := pk IS NULL OR nq.pages >= pk;
+  cur := CASE WHEN pk_now THEN nq.pages ELSE pk END;
+  IF nq.max_pages > 0 AND least(cur, nq.max_pages) / nq.max_pages >= min_used THEN
+    kind := 'notify queue'; object := 'server'; current_value := cur; limit_value := nq.max_pages;
+    used_fraction := round(least(cur, nq.max_pages) / nq.max_pages, 4); until_date := NULL; from_date := NULL; unknowns := '{}';
+    th := '{}';
+    IF nq.pages >= nq.max_pages THEN
+      rank_class := 1; state := 'full';
+      detail := format('the NOTIFY queue is full (%s of %s pages): every transaction that sends a NOTIFY fails at COMMIT', nq.pages, nq.max_pages);
+    ELSIF pk IS NULL THEN
+      rank_class := 4; state := 'current, not a peak';
+      detail := format('%s of %s pages of the NOTIFY queue in use now (%s%%)', nq.pages, nq.max_pages, round(100 * nq.used, 1));
+      th := th || 'no NOTIFY queue samples in the peak window: schedule limit_runway_sample_connections() every minute to report the peak rather than the share now'::text;
+    ELSE
+      rank_class := 4; state := 'peak';
+      obs := CASE WHEN pk_now THEN now() ELSE pk_at END;
+      detail := format('%s of %s pages of the NOTIFY queue at the peak over the last %s (%s), %s now',
+                       cur, nq.max_pages, peak_win, CASE WHEN pk_now THEN 'now' ELSE to_char(pk_at, 'YYYY-MM-DD HH24:MI') END, nq.pages);
+    END IF;
+    IF nq.pages > 0 THEN
+      IF pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') THEN
+        nh := 0;
+        FOR hr IN
+          SELECT a.pid, a.usename, coalesce(quote_literal(nullif(a.application_name, '')), 'no application_name') AS app,
+                 a.state, a.xact_start, (a.state = 'idle' AND a.wait_event = 'ClientWrite' AND a.xact_start IS NOT NULL) AS stuck
+            FROM pg_stat_activity a
+           WHERE a.backend_type = 'client backend' AND a.pid <> pg_backend_pid()
+             AND ((a.state = 'idle' AND a.wait_event = 'ClientWrite' AND a.xact_start IS NOT NULL)
+                  OR a.state LIKE 'idle in transaction%')
+           ORDER BY 6 DESC, a.xact_start, a.pid
+           LIMIT 3
+        LOOP
+          nh := nh + 1;
+          th := th || CASE WHEN hr.stuck
+                           THEN format('process %s (%s, %s) is a listener whose client is not reading: it has been delivering notifications since %s and is blocked writing to its client, so the queue cannot be emptied past it',
+                                       hr.pid, hr.usename, hr.app, to_char(hr.xact_start, 'YYYY-MM-DD HH24:MI:SS'))
+                           ELSE format('process %s (%s, %s) has been %s since %s: if it listens, the queue cannot be emptied until that transaction ends',
+                                       hr.pid, hr.usename, hr.app, hr.state, to_char(hr.xact_start, 'YYYY-MM-DD HH24:MI:SS')) END;
+        END LOOP;
+        IF nh = 0 THEN
+          th := th || 'no session is idle in a transaction or blocked delivering notifications now: the server log''s WARNING "NOTIFY queue is ...% full" names the process furthest behind'::text;
+        ELSE
+          th := th || 'the server log''s WARNING "NOTIFY queue is ...% full" names the process furthest behind'::text;
+        END IF;
+      ELSE
+        unknowns := ARRAY['which session holds the queue back is not established: without pg_read_all_stats this role cannot see other sessions'' state'];
+      END IF;
+    END IF;
+    "then" := th;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END IF;
+
+  -- ---------------------------------------------------------------- TOAST value IDs (0.10.0)
+  -- Each TOAST table holds at most about 4 billion values stored out of line (s30). Estimated, never
+  -- counted (limit_runway_toast_values()), and the estimate's method is in read_via. The catalog filter
+  -- comes first: the chunk count is the most values there can be, so a TOAST table whose reltuples is
+  -- under the threshold is never opened, nor one under 1% of the IDs whatever min_used says, so a call
+  -- with min_used 0 does not list every table that stores anything out of line (as relation size has a
+  -- floor of 1%). A TOAST table that was never vacuumed (reltuples < 0) is
+  -- skipped rather than have its file read: autovacuum vacuums a TOAST table on inserts alone (13 and
+  -- later), long before it holds a share of 4 billion values, and a server with many empty TOAST tables
+  -- would otherwise pay one file system call and one lock for each.
+  FOR r IN
+    SELECT c.oid, format('%I.%I', n.nspname, c.relname) AS obj
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_class tc ON tc.oid = c.reltoastrelid
+     WHERE c.relkind IN ('r', 'm') AND c.relpersistence <> 't'
+       AND tc.reltuples >= greatest(least(min_used, sample_thr), 0.01) * 4294950912
+  LOOP
+    -- 0.10.0: past the time budget the sample is not taken, and the chunk count alone would overstate
+    -- the values, so the table is left for a later call and counted in one row below.
+    IF clock_timestamp() >= tb.deadline THEN
+      tv_skip := tv_skip + 1;
+      IF tv_skip <= 5 THEN tv_names := tv_names || r.obj; END IF;
+      CONTINUE;
+    END IF;
+    SELECT * INTO tv FROM public.limit_runway_toast_values(r.oid, true);
+    CONTINUE WHEN tv.est_values IS NULL;
+    frac := tv.est_values / 4294950912;
+    kind := 'toast values'; object := r.obj; current_value := tv.est_values; limit_value := 4294950912;
+    from_date := NULL; until_date := NULL; unknowns := '{}'; via := 'estimate: ' || tv.how;
+    "then" := ARRAY['each new value takes the next free ID from the server-wide OID counter, and an ID already in the TOAST table costs one more index lookup, so inserts slow down as it fills; IDs are never renumbered, so the way out is to move rows to a new table or into partitions, each with its own TOAST table'];
+    IF frac >= 1 THEN
+      rank_class := 1; used_fraction := NULL; state := 'full';
+    ELSIF frac >= min_used
+          OR (can_hist AND frac >= sample_thr
+              AND EXISTS (SELECT 1 FROM public.limit_runway_project('toast values', object, 'runs out') p
+                           WHERE p.until_date <= now() + date_window)) THEN
+      rank_class := 3; used_fraction := round(frac, 4); state := 'no rate yet';
+    ELSE
+      via := NULL;
+      CONTINUE;
+    END IF;
+    detail := format('about %s of %s TOAST value IDs used in %s, an estimate (%s chunks)', tv.est_values, 4294950912, object, tv.chunks);
+    IF rank_class = 3 AND can_hist THEN
+      SELECT * INTO pj FROM public.limit_runway_project('toast values', object, 'runs out');
+      IF FOUND THEN
+        state := pj.state; until_date := pj.until_date; rspan := pj.rate_span; detail := detail || pj.suffix;
+        IF pj.until_date IS NOT NULL THEN rank_class := 2; END IF;
+      END IF;
+    END IF;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END LOOP;
+  IF tv_skip > 0 THEN
+    kind := 'toast values'; object := 'TOAST tables not sampled';
+    rank_class := 5; state := 'not established'; current_value := NULL; limit_value := NULL;
+    used_fraction := NULL; until_date := NULL; from_date := NULL; "then" := '{}';
+    detail := format('not checked: %s TOAST table(s) past 1%% of their value IDs were not sampled in this call, as limit_runway.time_budget (%s) was reached%s, among them %s',
+                     tv_skip, tb.budget, CASE WHEN tb.bad_value IS NOT NULL THEN format(', the default, as %L is not an interval of zero or more', tb.bad_value) ELSE '' END, array_to_string(tv_names, ', '));
+    unknowns := ARRAY[detail]; via := 'not read';
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := now(); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END IF;
+
+  -- ---------------------------------------------------------------- columns (0.10.0)
+  -- A table can have at most 1600 columns, and a dropped column still counts: it keeps its attribute
+  -- number, and ADD COLUMN takes the next one, so a table altered often reaches the limit while it looks
+  -- small (s31). pg_class.relnatts is that count, dropped columns included. Catalog only. A partition
+  -- has its own count; ADD COLUMN on the parent fails if any partition is full. Never under 160 (10%),
+  -- whatever min_used says, so min_used 0 does not give every table a row.
+  FOR r IN
+    SELECT format('%I.%I', n.nspname, c.relname) AS obj, c.relkind, c.relnatts::numeric AS natts,
+           (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attnum > 0 AND a.attisdropped) AS dropped
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relkind IN ('r', 'p', 'f') AND c.relnatts >= greatest(min_used, 0.1) * 1600
+       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  LOOP
+    kind := 'columns'; object := r.obj; current_value := r.natts; limit_value := 1600;
+    used_fraction := round(least(r.natts, 1600) / 1600, 4); until_date := NULL; from_date := NULL; unknowns := '{}';
+    "then" := ARRAY['VACUUM FULL and CLUSTER keep the dropped columns'' numbers; only a new table, filled from this one, starts the count again'];
+    IF r.natts >= 1600 THEN
+      rank_class := 1; state := 'full';
+      detail := format('%s has %s columns, %s of them dropped: ADD COLUMN fails', r.obj, r.natts, r.dropped);
+    ELSE
+      rank_class := 4; state := 'in use';
+      detail := format('%s has used %s of 1600 column numbers, %s of them by dropped columns', r.obj, r.natts, r.dropped);
+    END IF;
+    rank_label := CASE WHEN rank_class = 1 THEN lbl[1] ELSE 'in use' END; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END LOOP;
+
   -- ---------------------------------------------------------------- lock fast-path overflow (PostgreSQL 19+)
   -- PostgreSQL 19 keeps cluster-wide cumulative lock counters in pg_stat_lock. Read them only when
   -- the server is 19 or later and the view exists; PostgreSQL 14 to 18 never read the view and their
@@ -1513,7 +2366,7 @@ END
 $fn$;
 
 COMMENT ON FUNCTION public.limit_runway_findings(numeric, interval) IS
-  'Every limit worth reporting, with its finding state (failing now, a date, no rate yet or not moving, a peak, not established), current value, limit, share used where meaningful, secondary facts in "then" and gaps in "unknowns". Never a negative count and never more than 100% used. Since 0.2, a projected date where limit_runway_history holds two samples in one unbroken series that moved. Since 0.4, a partition finding also carries from_date, the last partition''s lower bound, so the width is exact for limit_runway_command(). Since 0.8.0, connection rows are the peak over limit_runway.peak_window (default 7 days) where limit_runway_sample_connections() has recorded samples, and on PostgreSQL 18 and later an inactive slot carries the date idle_replication_slot_timeout invalidates it. Since 0.9.0, no projected date until the samples behind it span limit_runway.min_span (default 1 day), and rate_span gives that span; observed_at says when current_value was read and read_via how; and four kinds are new: key (an integer key with no sequence, read through its index), relation size (2^32 - 1 blocks), and the server-wide counts replication slots, wal senders and prepared transactions. Read-only.';
+  'Every limit worth reporting, with its finding state (failing now, a date, no rate yet or not moving, a peak, not established), current value, limit, share used where meaningful, secondary facts in "then" and gaps in "unknowns". Never a negative count and never more than 100% used. Since 0.2, a projected date where limit_runway_history holds two samples in one unbroken series that moved. Since 0.4, a partition finding also carries from_date, the last partition''s lower bound, so the width is exact for limit_runway_command(). Since 0.8.0, connection rows are the peak over limit_runway.peak_window (default 7 days) where limit_runway_sample_connections() has recorded samples, and on PostgreSQL 18 and later an inactive slot carries the date idle_replication_slot_timeout invalidates it. Since 0.9.0, no projected date until the samples behind it span limit_runway.min_span (default 1 day), and rate_span gives that span; observed_at says when current_value was read and read_via how; and four kinds are new: key (an integer key with no sequence, read through its index), relation size (2^32 - 1 blocks), and the server-wide counts replication slots, wal senders and prepared transactions. Since 0.10.0, four more: lock table (the shared lock table, as a peak where limit_runway_sample_connections() has samples), notify queue (the NOTIFY queue, the same way), toast values (an estimate of the values a table stores out of line, against about 4 billion IDs) and columns (attribute numbers used, dropped columns included, against 1600). Also since 0.10.0, the optional per-relation reads (file sizes, behind-the-data reads, key reads, TOAST samples) stop at limit_runway_time_budget() (limit_runway.time_budget, default 20 s, or two thirds of statement_timeout), and what was left is one not-established row per kind. Read-only.';
 
 
 -- ---------------------------------------------------------------- keys with nothing to watch
@@ -1531,24 +2384,32 @@ RETURNS TABLE (
 )
 LANGUAGE sql STABLE
 SET search_path = pg_catalog, pg_temp
+-- 0.9.1: no JIT. Its catalog queries are estimated costly on a large catalog, and compiling them
+-- took 0.6 s each on 20,000 tables, longer than running them.
+SET jit = off
 SET lock_timeout = '1s'
 AS $$
   SELECT k.object, k.key_kind, k.coltype,
-         'no sequence, and not watched: ' || k.reason
-    FROM public.limit_runway_keys(false) k
-   WHERE k.reason IS NOT NULL
+         CASE WHEN k.not_counter IS NOT NULL THEN 'no sequence, and not a counter: ' || k.not_counter
+              ELSE 'no sequence, and not watched: ' || k.reason END
+    FROM public.limit_runway_keys(true) k
+   WHERE k.reason IS NOT NULL OR k.not_counter IS NOT NULL
    ORDER BY 1, 2
 $$;
 
 COMMENT ON FUNCTION public.limit_runway_unwatched() IS
   'Integer columns in a primary key or unique index that have no sequence and that '
-  'limit_runway_findings() cannot read either: no valid btree index leads with the column, or this role '
-  'has no grant on it. Since 0.9.0 the other keys without a sequence are read through their index and '
-  'reported as kind ''key''. Catalog only; no table is read.';
+  'limit_runway_findings() does not watch: no valid btree index leads with the column, this role has no '
+  'grant on it, or (0.9.1) it is not a counter, being a later column of a composite key or holding values '
+  'spread like a hash or random number. Since 0.9.0 the other keys without a sequence are read through '
+  'their index and reported as kind ''key''. Reads only index ends, as limit_runway_findings() does.';
 
+-- 0.10.0: kind and detail break the last ties, so the same findings always come in the same order. Up
+-- to 0.9.x two rows with the same object (the server's lock table and its NOTIFY queue, or a database's
+-- XID and MultiXact ages) came in whatever order the plan gave, which changed after a major upgrade.
 CREATE VIEW public.limit_runway AS
   SELECT * FROM public.limit_runway_findings()
-   ORDER BY rank_class, until_date NULLS LAST, used_fraction DESC NULLS LAST, object;
+   ORDER BY rank_class, until_date NULLS LAST, used_fraction DESC NULLS LAST, object, kind, detail;
 
 COMMENT ON VIEW public.limit_runway IS
   'limit_runway_findings() with its defaults, most urgent first, as docs/ranking.md orders them.';
@@ -1565,8 +2426,13 @@ AS $$
          || coalesce((SELECT ' Not established: ' || string_agg(u, '; ') || '.'
                         FROM unnest(f.unknowns) u WHERE u <> f.detail), '')
     FROM public.limit_runway_findings(min_used, date_window) f
-   ORDER BY f.rank_class, f.until_date NULLS LAST, f.used_fraction DESC NULLS LAST, f.object
+   -- 0.10.0: kind and detail break the last ties (see the view), so the order is always the same.
+   ORDER BY f.rank_class, f.until_date NULLS LAST, f.used_fraction DESC NULLS LAST, f.object, f.kind, f.detail
 $$;
+
+COMMENT ON FUNCTION public.limit_runway_text(numeric, interval) IS
+  'limit_runway_findings() as one line of text each, most urgent first, in the view''s order (0.10.0: '
+  'kind and detail break the last ties, so the same findings always come in the same order).';
 
 -- Closed by default, invoker's rights, as pg_bloat_cause: a role reads what its own privileges allow,
 -- and the unknowns say what that hides.
@@ -1585,6 +2451,9 @@ RETURNS TABLE (kind text, sampled bigint, below_threshold bigint, not_establishe
 LANGUAGE plpgsql
 -- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
 SET search_path = pg_catalog, pg_temp
+-- 0.9.1: no JIT. Its catalog queries are estimated costly on a large catalog, and compiling them
+-- took 0.6 s each on 20,000 tables, longer than running them.
+SET jit = off
 SET lock_timeout = '1s'
 AS $fn$
 #variable_conflict use_column
@@ -1602,9 +2471,11 @@ DECLARE
   n_slot  bigint := 0;
   n_key   bigint := 0; b_key bigint := 0; x_key bigint := 0;
   n_rel   bigint := 0; b_rel bigint := 0;
+  n_tv    bigint := 0; b_tv  bigint := 0;
   bs      numeric := current_setting('block_size')::numeric;
   pos     numeric;
   lim     numeric;
+  szm     jsonb;
 BEGIN
   IF NOT has_table_privilege('public.limit_runway_history', 'INSERT')
      OR NOT has_table_privilege('public.limit_runway_history', 'SELECT') THEN
@@ -1688,7 +2559,7 @@ BEGIN
   -- 0.9.0: keys without a sequence, read through the end of the index that leads with them, from the
   -- threshold or once already sampled, as sequences are. A key that cannot be read is counted as not
   -- established and never recorded as a position.
-  FOR r IN SELECT * FROM public.limit_runway_keys(true) LOOP
+  FOR r IN SELECT * FROM public.limit_runway_keys(true) WHERE not_counter IS NULL LOOP
     IF r.reason IS NOT NULL THEN x_key := x_key + 1; CONTINUE; END IF;
     pos := greatest(coalesce(r.max_value, 0), 0); lim := r.typmax;
     IF pos / lim >= thr
@@ -1704,6 +2575,23 @@ BEGIN
   -- 0.9.0: relation sizes in bytes against 2^32 - 1 blocks, from the threshold or once already sampled.
   -- pg_relation_size() is called only where relpages already reaches the threshold, or the relation was
   -- sampled before, or has never been vacuumed or analyzed.
+  -- 0.9.1: the sizes in batches first (limit_runway_relation_sizes()), tables, indexes and
+  -- materialized views, then the TOAST tables of the tables that are not empty (see
+  -- limit_runway_findings()).
+  szm := public.limit_runway_relation_sizes(ARRAY(
+           SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('r', 'm', 'i') AND c.relpersistence <> 't'
+              AND (c.relpages::numeric >= thr * 4294967295::numeric OR c.reltuples < 0
+                   OR EXISTS (SELECT 1 FROM public.limit_runway_history h
+                               WHERE h.kind = 'relation size' AND h.object = format('%I.%I', n.nspname, c.relname)))));
+  szm := szm || public.limit_runway_relation_sizes(ARRAY(
+           SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_class o ON o.reltoastrelid = c.oid
+            WHERE c.relkind = 't' AND c.relpersistence <> 't'
+              AND (c.relpages::numeric >= thr * 4294967295::numeric OR c.reltuples < 0
+                   OR EXISTS (SELECT 1 FROM public.limit_runway_history h
+                               WHERE h.kind = 'relation size' AND h.object = format('%I.%I', n.nspname, c.relname)))
+              AND coalesce((szm ->> o.oid::text)::numeric, 1) > 0));
   FOR r IN
     SELECT format('%I.%I', n.nspname, c.relname) AS obj, c.oid
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -1712,11 +2600,7 @@ BEGIN
             OR EXISTS (SELECT 1 FROM public.limit_runway_history h
                         WHERE h.kind = 'relation size' AND h.object = format('%I.%I', n.nspname, c.relname)))
   LOOP
-    BEGIN
-      pos := pg_relation_size(r.oid, 'main');
-    EXCEPTION WHEN undefined_table OR insufficient_privilege THEN
-      CONTINUE;
-    END;
+    pos := (szm ->> r.oid::text)::numeric;
     CONTINUE WHEN pos IS NULL;
     lim := 4294967295::numeric * bs;
     IF pos / lim >= thr
@@ -1732,6 +2616,29 @@ BEGIN
   -- One INSERT for the whole sample. A new epoch whenever the position fell or the limit changed since
   -- the previous sample of the same key: a setval or restore, a cycling sequence's wrap, a column
   -- widened, an age that fell after a freeze. A rate is never fitted across one.
+  -- 0.10.0: TOAST value IDs, by the same estimate limit_runway_findings() gives (limit_runway_toast_values()),
+  -- from the same threshold. The catalog filter first: the chunk count is the most values there can be.
+  FOR r IN
+    SELECT c.oid, format('%I.%I', n.nspname, c.relname) AS obj
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_class tc ON tc.oid = c.reltoastrelid
+     WHERE c.relkind IN ('r', 'm') AND c.relpersistence <> 't'
+       AND (tc.reltuples >= thr * 4294950912
+            OR format('%I.%I', n.nspname, c.relname) IN (SELECT h.object FROM public.limit_runway_history h
+                                                          WHERE h.kind = 'toast values'))
+  LOOP
+    SELECT est_values INTO pos FROM public.limit_runway_toast_values(r.oid, true);
+    CONTINUE WHEN pos IS NULL;
+    lim := 4294950912;
+    IF pos / lim >= thr
+       OR EXISTS (SELECT 1 FROM public.limit_runway_history h
+                   WHERE h.kind = 'toast values' AND h.object = r.obj) THEN
+      ks := ks || 'toast values'::text; os := os || r.obj; ps := ps || pos; ls := ls || lim;
+      n_tv := n_tv + 1;
+    ELSE
+      b_tv := b_tv + 1;
+    END IF;
+  END LOOP;
+
   INSERT INTO public.limit_runway_history AS h (sampled_at, kind, object, position, limit_value, epoch)
   SELECT at, c.k, c.o, c.p, c.l,
          CASE WHEN prev.epoch IS NULL THEN 0
@@ -1751,7 +2658,8 @@ BEGIN
                       ('multixact', n_db, 0::bigint, 0::bigint),
                       ('replication slot', n_slot, 0::bigint, 0::bigint),
                       ('key', n_key, b_key, x_key),
-                      ('relation size', n_rel, b_rel, 0::bigint);
+                      ('relation size', n_rel, b_rel, 0::bigint),
+                      ('toast values', n_tv, b_tv, 0::bigint);
 END
 $fn$;
 
@@ -1799,7 +2707,10 @@ REVOKE EXECUTE ON FUNCTION public.limit_runway_prune(interval) FROM PUBLIC;
 -- one row per limit. Rows go to limit_runway_history with kind 'connections' and the finding's own
 -- object ('server', 'role "x"', 'database "y"'), epoch 0, since no rate is ever fitted to them.
 -- Runs with the caller's rights. Without pg_read_all_stats every count would read low, so it records
--- nothing and says so rather than writing a low peak.
+-- no connection count and says so rather than writing a low peak.
+-- 0.10.0: the shared lock table and the NOTIFY queue are peaks too, for the same reason, and are read
+-- here by the same rule, as kinds 'lock table' and 'notify queue' with object 'server'. Neither needs
+-- pg_read_all_stats, so they are recorded whatever the role. One row per kind is returned.
 CREATE FUNCTION public.limit_runway_sample_connections(sampled_at timestamptz DEFAULT NULL)
 RETURNS TABLE (kind text, sampled bigint, below_threshold bigint, not_established bigint)
 LANGUAGE plpgsql
@@ -1811,8 +2722,11 @@ AS $fn$
 DECLARE
   at       timestamptz := coalesce(limit_runway_sample_connections.sampled_at, statement_timestamp());
   reserved int;
-  n        bigint;
-  seen     bigint;
+  stats    boolean := pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER');
+  lt       record;
+  nq       record;
+  n_c      bigint; s_c bigint;
+  n_l      bigint; n_q bigint;
 BEGIN
   IF NOT has_table_privilege('public.limit_runway_history', 'INSERT')
      OR NOT has_table_privilege('public.limit_runway_history', 'SELECT') THEN
@@ -1820,55 +2734,65 @@ BEGIN
       MESSAGE = 'limit_runway_sample_connections() needs SELECT and INSERT on limit_runway_history; nothing was sampled',
       HINT = 'GRANT SELECT, INSERT ON limit_runway_history TO the role that runs the sample (INSTALL.md).';
   END IF;
-  IF NOT pg_has_role(current_user, 'pg_read_all_stats', 'MEMBER') THEN
-    RETURN QUERY VALUES ('connections'::text, 0::bigint, 0::bigint, 1::bigint);
-    RETURN;
-  END IF;
 
+  -- 0.10.0: the lock table and the NOTIFY queue, read here once a minute too. Neither needs
+  -- pg_read_all_stats: pg_locks and pg_notification_queue_usage() show every session's share to any role.
+  SELECT * INTO lt FROM public.limit_runway_lock_table();
+  SELECT * INTO nq FROM public.limit_runway_notify_queue();
   reserved := nullif(current_setting('reserved_connections', true), '')::int;
-  WITH c(o, p, l) AS (
-    SELECT 'server'::text,
+  WITH c(k, o, p, l) AS (
+    SELECT 'connections'::text, 'server'::text,
            (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend')::numeric,
            (current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int
               - coalesce(reserved, 0))::numeric
+     WHERE stats
     UNION ALL
-    SELECT format('role %I', rolname),
+    SELECT 'connections', format('role %I', rolname),
            (SELECT count(*) FROM pg_stat_activity WHERE usename = rolname AND backend_type = 'client backend')::numeric,
            rolconnlimit::numeric
-      FROM pg_roles WHERE rolconnlimit > 0 AND NOT rolsuper
+      FROM pg_roles WHERE rolconnlimit > 0 AND NOT rolsuper AND stats
     UNION ALL
-    SELECT format('database %I', datname),
+    SELECT 'connections', format('database %I', datname),
            (SELECT count(*) FROM pg_stat_activity a WHERE a.datname = d.datname AND a.backend_type = 'client backend')::numeric,
            datconnlimit::numeric
-      FROM pg_database d WHERE datconnlimit > 0
+      FROM pg_database d WHERE datconnlimit > 0 AND stats
+    UNION ALL
+    SELECT 'lock table', 'server', lt.entries, lt.capacity WHERE lt.capacity > 0
+    UNION ALL
+    SELECT 'notify queue', 'server', nq.pages, nq.max_pages WHERE nq.max_pages > 0
   ), w AS (
     INSERT INTO public.limit_runway_history AS h (sampled_at, kind, object, position, limit_value, epoch)
-    SELECT at, 'connections', c.o, c.p, c.l, 0
+    SELECT at, c.k, c.o, c.p, c.l, 0
       FROM c
       LEFT JOIN LATERAL (
         SELECT max(x.position) AS top,
                (array_agg(x.limit_value ORDER BY x.sampled_at DESC))[1] AS last_limit
           FROM public.limit_runway_history x
-         WHERE x.kind = 'connections' AND x.object = c.o
+         WHERE x.kind = c.k AND x.object = c.o
            AND x.sampled_at >= date_trunc('hour', at) AND x.sampled_at < at
       ) b ON true
      WHERE b.top IS NULL OR c.p > b.top OR c.l <> b.last_limit
     ON CONFLICT DO NOTHING
-    RETURNING 1
+    RETURNING h.kind
   )
-  SELECT (SELECT count(*) FROM w), (SELECT count(*) FROM c) INTO n, seen;
+  SELECT (SELECT count(*) FROM w WHERE w.kind = 'connections'), (SELECT count(*) FROM c WHERE c.k = 'connections'),
+         (SELECT count(*) FROM w WHERE w.kind = 'lock table'), (SELECT count(*) FROM w WHERE w.kind = 'notify queue')
+    INTO n_c, s_c, n_l, n_q;
 
-  RETURN QUERY VALUES ('connections'::text, n, seen - n, 0::bigint);
+  RETURN QUERY VALUES ('connections'::text, n_c, s_c - n_c, CASE WHEN stats THEN 0 ELSE 1 END::bigint),
+                      ('lock table', n_l, 1 - n_l, 0::bigint),
+                      ('notify queue', n_q, 1 - n_q, 0::bigint);
 END
 $fn$;
 
 COMMENT ON FUNCTION public.limit_runway_sample_connections(timestamptz) IS
   'Record client connection counts for the server and for every role and database with a connection '
-  'limit, in limit_runway_history under kind ''connections'', for the peak limit_runway_findings() '
-  'reports over limit_runway.peak_window (default 7 days). Writes a row only for a new high in the '
-  'clock hour, the first sample of the hour, or a changed limit. Needs pg_read_all_stats, or it records '
-  'nothing and returns not_established = 1. Schedule every minute; sampled_at is for fixtures. '
-  'below_threshold counts the limits it read and did not need to write.';
+  'limit, and (0.10.0) the shared lock table and the NOTIFY queue, in limit_runway_history under kinds '
+  '''connections'', ''lock table'' and ''notify queue'', for the peaks limit_runway_findings() reports over '
+  'limit_runway.peak_window (default 7 days). Writes a row only for a new high in the clock hour, the '
+  'first sample of the hour, or a changed limit. Connection counts need pg_read_all_stats, or none is '
+  'recorded and its row returns not_established = 1; the lock table and the queue need no grant. '
+  'Schedule every minute; sampled_at is for fixtures. Returns one row per kind.';
 
 REVOKE EXECUTE ON FUNCTION public.limit_runway_sample_connections(timestamptz) FROM PUBLIC;
 
@@ -2141,6 +3065,9 @@ AS $$
            WHEN 'replication slots' THEN format('ALTER SYSTEM SET max_replication_slots = %s;', p_limit_value * 2)
            WHEN 'wal senders' THEN format('ALTER SYSTEM SET max_wal_senders = %s;', p_limit_value * 2)
            WHEN 'prepared transactions' THEN format('ALTER SYSTEM SET max_prepared_transactions = %s;', p_limit_value * 2)
+           -- 0.10.0: the setting that sizes the lock table, doubled; the finding's limit is the table's size.
+           WHEN 'lock table' THEN format('ALTER SYSTEM SET max_locks_per_transaction = %s;',
+                                         current_setting('max_locks_per_transaction')::int * 2)
            WHEN 'xid' THEN
              CASE WHEN p_object LIKE 'database %' THEN 'VACUUM (FREEZE);'
                   ELSE format('VACUUM (FREEZE) %s;', p_object) END
@@ -2170,6 +3097,7 @@ AS $$
            WHEN 'replication slots' THEN 'takes effect only after a restart; dropping a slot nobody uses frees one at once and is the cheaper step when one is inactive'
            WHEN 'wal senders' THEN 'takes effect only after a restart, and every standby of this server must then be set at least as high before it restarts'
            WHEN 'prepared transactions' THEN 'takes effect only after a restart, and every standby must be set at least as high; it does not end the transactions already prepared, which COMMIT PREPARED or ROLLBACK PREPARED does'
+           WHEN 'lock table' THEN 'takes effect only after a restart, and every standby must be set at least as high before it restarts; it costs shared memory for every server process, and a session that takes thousands of locks, such as one touching every partition, is the other way out'
            WHEN 'xid' THEN
              CASE WHEN p_object LIKE 'database %'
                   THEN 'every table in the database; the least destructive step that lowers the age, and it is not cheap. Run it outside a transaction block'
@@ -2199,6 +3127,11 @@ AS $$
            WHEN 'replication slots' THEN p_limit_value IS NOT NULL
            WHEN 'wal senders' THEN p_limit_value IS NOT NULL
            WHEN 'prepared transactions' THEN p_limit_value IS NOT NULL
+           -- 0.10.0: no one statement empties the NOTIFY queue (the listener that holds it must read or go),
+           -- renumbers TOAST value IDs, or takes back dropped columns' numbers.
+           WHEN 'notify queue' THEN false
+           WHEN 'toast values' THEN false
+           WHEN 'columns' THEN false
            ELSE true
          END
 $$;
@@ -2254,5 +3187,5 @@ COMMENT ON FUNCTION public.limit_runway_command(numeric) IS
 REVOKE EXECUTE ON FUNCTION public.limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric, numeric) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.limit_runway_command(numeric) FROM PUBLIC;
 
-INSERT INTO public.limit_runway_script_install (version) VALUES ('0.9.0');
+INSERT INTO public.limit_runway_script_install (version) VALUES ('0.10.0');
 COMMIT;

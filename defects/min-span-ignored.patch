@@ -1,6 +1,6 @@
---- a/pg_limit_runway--0.9.0.sql
-+++ b/pg_limit_runway--0.9.0.sql
-@@ -483,7 +483,7 @@
+--- a/pg_limit_runway--0.10.0.sql
++++ b/pg_limit_runway--0.10.0.sql
+@@ -755,7 +755,7 @@
        FROM n LEFT JOIN w7 ON true LEFT JOIN w24 ON true
    )
    SELECT s.c, k.e, s.mn, r.at, r.pos, r.lim, r.r7, r.r24,
@@ -9,7 +9,7 @@
                THEN r.at + (greatest(r.lim - r.pos, 0) / r.r7)  * interval '1 day' END,
           CASE WHEN r.r24 > 0 AND r.sp24 >= m.min_span
                THEN r.at + (greatest(r.lim - r.pos, 0) / r.r24) * interval '1 day' END,
-@@ -515,7 +515,7 @@
+@@ -787,7 +787,7 @@
      SELECT p.*,
             -- Too short: the 7-day slope does not span limit_runway.min_span yet, so no date and no
             -- "not moving" either; the finding goes by the share used until it does.

@@ -1,0 +1,21 @@
+
+what the usual check shows: the live columns
+ churn: 100 columns in information_schema
+
+what actually happens
+ ALTER TABLE ... ADD COLUMN: ERROR: tables can have at most 1600 columns
+
+the evidence
+ pg_class.relnatts after VACUUM FULL: 1600, dropped: 1500
+
+what pg_limit_runway says
+ [failing now] columns lr_scen.churn: lr_scen.churn has 1600 columns, 1500 of them dropped: ADD COLUMN fails. Then: VACUUM FULL and CLUSTER keep the dropped columns' numbers; only a new table, filled from this one, starts the count again.
+ [in use] columns lr_scen.half: lr_scen.half has used 851 of 1600 column numbers, 800 of them by dropped columns. Then: VACUUM FULL and CLUSTER keep the dropped columns' numbers; only a new table, filled from this one, starts the count again.
+
+checks
+ PASS finding for lr_scen.churn: full (class 1), then %VACUUM FULL and CLUSTER keep%
+ PASS finding for lr_scen.half: in use (class 4)
+ PASS no command for a full table: no one statement takes the numbers back
+
+expected finding
+ columns / lr_scen.churn: 1600 of 1600, full, class 1; lr_scen.half: 851 of 1600, in use, class 4.

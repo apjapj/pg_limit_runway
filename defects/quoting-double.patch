@@ -1,6 +1,6 @@
---- a/pg_limit_runway--0.9.0.sql
-+++ b/pg_limit_runway--0.9.0.sql
-@@ -2102,18 +2102,19 @@
+--- a/pg_limit_runway--0.10.0.sql
++++ b/pg_limit_runway--0.10.0.sql
+@@ -3026,18 +3026,19 @@
  AS $$
    WITH x AS (
      SELECT @extschema@.limit_runway_urgency(p_rank_class, p_until_date, p_used_fraction,
@@ -25,7 +25,7 @@
             WHEN 'key' THEN
               format('ALTER TABLE %I.%I ALTER COLUMN %I TYPE bigint;',
                      pi.parts[1], pi.parts[2], pi.parts[3])
-@@ -2130,8 +2131,8 @@
+@@ -3057,8 +3058,8 @@
               -- carry the last partition's name. The name is quoted once with the suffix inside the
               -- quotes, so a mixed-case table gets "Events Tbl_20260301" and not "Events Tbl"_20260301.
               format('CREATE TABLE %I.%I PARTITION OF %I.%I FOR VALUES FROM (%L) TO (%L);',

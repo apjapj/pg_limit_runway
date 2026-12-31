@@ -160,17 +160,17 @@ SELECT is((SELECT count(*)::int FROM limit_runway_command(0) c
           0, 'no not-established finding is returned: a gap is not something to act on');
 SELECT is((SELECT count(*)::int FROM limit_runway_command(0)),
           (SELECT count(*)::int FROM limit_runway_findings(0)
-            WHERE state <> 'not established' AND kind NOT IN ('locks', 'relation size') AND NOT (kind = 'partition' AND from_date IS NULL)
+            WHERE state <> 'not established' AND kind NOT IN ('locks', 'relation size', 'notify queue', 'toast values', 'columns') AND NOT (kind = 'partition' AND from_date IS NULL)
             AND NOT (kind = 'key' AND limit_value >= 9223372036854775807)),
           'the command list is exactly the findings that need action, so the two cannot drift');
 SELECT is((SELECT count(*)::int FROM limit_runway_command(0.5)),
           (SELECT count(*)::int FROM limit_runway_findings(0.5)
-            WHERE state <> 'not established' AND kind NOT IN ('locks', 'relation size') AND NOT (kind = 'partition' AND from_date IS NULL)
+            WHERE state <> 'not established' AND kind NOT IN ('locks', 'relation size', 'notify queue', 'toast values', 'columns') AND NOT (kind = 'partition' AND from_date IS NULL)
             AND NOT (kind = 'key' AND limit_value >= 9223372036854775807)),
           'the same holds at the 0.5 default, which is not the same set as min_used 0');
 SELECT is((SELECT array_agg(object)::text FROM limit_runway_command(0)),
           (SELECT array_agg(object)::text FROM (SELECT object FROM limit_runway_findings(0)
-              WHERE state <> 'not established' AND kind NOT IN ('locks', 'relation size') AND NOT (kind = 'partition' AND from_date IS NULL)
+              WHERE state <> 'not established' AND kind NOT IN ('locks', 'relation size', 'notify queue', 'toast values', 'columns') AND NOT (kind = 'partition' AND from_date IS NULL)
             AND NOT (kind = 'key' AND limit_value >= 9223372036854775807)
               ORDER BY rank_class, until_date NULLS LAST, used_fraction DESC NULLS LAST, object) f),
           'the command list carries the findings order, not an arbitrary one');
