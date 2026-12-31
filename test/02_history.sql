@@ -73,12 +73,13 @@ CREATE TEMP TABLE hd AS SELECT array_agg(epoch ORDER BY sampled_at) AS e FROM li
 
 -- E, on its own timeline, after the first block is read and the history emptied: every sample also
 -- samples every key already in the table, so E's instants would otherwise land in A to G's series.
--- 100 seven days back, 165 half a day back, 215 now.
+-- 100 seven days back, 165 a day back, 215 now. 0.9.0: a day, not half a day, because a slope gives a
+-- date only once its samples span limit_runway.min_span (default 1 day), the 24-hour one included.
 TRUNCATE limit_runway_history;
 SELECT setval('lr_h.e_seq', 100);
 SELECT * FROM limit_runway_sample(now() - interval '7 days');
 SELECT setval('lr_h.e_seq', 165);
-SELECT * FROM limit_runway_sample(now() - interval '12 hours');
+SELECT * FROM limit_runway_sample(now() - interval '1 day');
 SELECT setval('lr_h.e_seq', 215);
 SELECT * FROM limit_runway_sample(now() + interval '1 second');
 CREATE TEMP TABLE fe AS SELECT * FROM limit_runway_findings(0.1);
@@ -114,13 +115,13 @@ SELECT is((SELECT count(*)::int FROM f WHERE object = 'lr_h.d.id' AND until_date
           'never a rate fitted across the reset, which here would have been negative');
 
 -- ---------------------------------------------------------------- two rates that disagree
-SELECT ok((SELECT detail FROM fe WHERE object = 'lr_h.e.id') LIKE '%the last 24 hours ran at 100 per day, which gives%',
+SELECT ok((SELECT detail FROM fe WHERE object = 'lr_h.e.id') LIKE '%the last 24 hours ran at 50 per day, which gives%',
           'a 24-hour rate more than twice the 7-day one is given beside it, not instead of it');
 SELECT is((SELECT until_date FROM fe WHERE object = 'lr_h.e.id'),
           (SELECT until_24h FROM limit_runway_projection('sequence', 'lr_h.e.id')),
           'and the row is ranked by the sooner date, the 24-hour one');
-SELECT is((SELECT round(rate_24h) FROM limit_runway_projection('sequence', 'lr_h.e.id')), 100::numeric,
-          '50 calls in the last half day is 100 a day');
+SELECT is((SELECT round(rate_24h) FROM limit_runway_projection('sequence', 'lr_h.e.id')), 50::numeric,
+          '50 calls in the last day is 50 a day');
 
 -- ---------------------------------------------------------------- the threshold, and its exception
 SELECT is((SELECT count(*)::int FROM limit_runway_history WHERE object = 'lr_h.f.id'), 0,

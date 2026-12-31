@@ -1,5 +1,55 @@
 # pg_limit_runway changelog
 
+## 0.9.0 (2026-12-31)
+
+No date from too little history, and four new kinds of limit. The 0.8.0 -> 0.9.0 update drops and
+recreates `limit_runway_findings()`, the `limit_runway` view and `limit_runway_text()`, so grants on
+them must be re-issued; the update prints each one as a `WARNING`.
+
+**No date until the samples cover a day.** 0.8.0 gave a projected date from any two samples. In a lab,
+two samples taken two seconds apart dated a limit "tomorrow", and the alerts ranked it as under a day.
+A slope now gives a date only when its two samples are at least `limit_runway.min_span` apart, default
+`1 day`. Until then the finding is `no rate yet`, ranked and alerted by the share of the limit used,
+and its detail says how much history there is and when the first date can come. The rule lives in one
+place, `limit_runway_min_span()`, and every path that gives a date reads it: the findings, the view,
+the text, `limit_runway_notify()`, the commands' tiers and `limit_runway_rate()`, whose `rate_source`
+is the new value `too short` meanwhile. The 24-hour slope is held to the same minimum, so with the
+default it needs a sample about a day old, which an hourly schedule has. A bad value falls back to the
+default and says so; `0` restores the 0.8.0 behaviour. Scenario s23.
+
+**Three new columns** on `limit_runway_findings()` and the view, after `from_date`: `rate_span`, the
+time the samples behind a projected date cover; `observed_at`, when `current_value` was read (the
+sample's time for a connection peak); `read_via`, how a value that needs a table read was read
+(`index <name>`, `file size`, `not read`), otherwise NULL.
+
+**Keys the application numbers** (kind `key`, object `schema.table.column`). Integer primary-key and
+unique columns with no sequence were only listed by `limit_runway_unwatched()`. Their highest value is
+now read through the end of a valid btree index that leads with the column, one leaf page, and
+reported by the sequence rules, with dates once sampled. A key with no such index (the second column
+of a composite key, say) or that the role cannot read gets a `not established` row of its own whose
+detail starts `not checked:`, so it is never left out. `limit_runway_unwatched()` keeps its row type and
+now lists only those keys; partitions are no longer listed apart from their parent. Command: `ALTER
+TABLE ... TYPE bigint` for `int2`/`int4`, none for `int8`. Scenario s24.
+
+**Relation size** (kind `relation size`, object `schema.relation`). A table, index, materialized view
+or TOAST table cannot pass 2^32 - 1 blocks, 32 TB at 8 kB; each partition is checked on its own.
+`pg_relation_size()` is called only where `relpages` reaches 1% of the limit or the relation was never
+vacuumed or analyzed. No command.
+
+**Server-wide counts** (kinds `replication slots`, `wal senders`, `prepared transactions`, object
+`server`). Against `max_replication_slots`, `max_wal_senders` and `max_prepared_transactions`; class 1
+`full`, else class 4 `in use` from `min_used`; no row when a setting is 0. The plural kind keeps the
+slot count apart from the per-slot `replication slot` rows. Command: `ALTER SYSTEM SET` to double the
+setting, with the restart and standby requirements in the note. Scenario s25.
+
+**Sampler.** `limit_runway_sample()` records keys and relation sizes from `limit_runway.sample_min_used`
+(default 10%) or once already sampled, as it does sequences, and returns a row for each.
+
+**For readers.** Existing kinds, object names and columns are unchanged; the new columns are appended.
+pg_config_risk reads `limit_runway_rate()`, which keeps its row type and grant; its xid date waits for
+a day of samples like every other. pg_connection_cause reads connection rows by name and is unaffected.
+The abstract is now "Which hard limit will we hit next, and when?".
+
 ## 0.8.0 (2026-12-29)
 
 Connection headroom as a peak, and a date for idle slots on PostgreSQL 18 and later. The 0.7.3 ->

@@ -1,0 +1,8 @@
+id=min-span-ignored
+class=logic
+found=a report-tool lab run, 2026-12-30: two samples two seconds apart dated a limit "tomorrow"
+fixed=0.9.0
+test=test/10_min_span_and_new_kinds.sql
+detail=limit_runway_projection() gave a date from any two samples, however close together, and
+       limit_runway_project() called it projected. test/10 lays down two samples ten seconds apart
+       and requires no date; this patch removes the minimum-span checks and must make it fail.

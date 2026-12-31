@@ -161,6 +161,18 @@ reader without `SELECT` on the history, the row is the count now, "current, not 
 Measured by scenario s22: three sessions for a role limited to 4, gone before the finding is read,
 reported as [3](../scenarios/evidence/s22_connection_peak.pg18.txt) of 4 at the peak and 0 now.
 
+## Keys, relation sizes and the minimum span (0.9.0)
+
+`limit_runway_sample()` records two more kinds from the same threshold as sequences
+(`limit_runway.sample_min_used`, default 10%) or once a key is already in the table: `key`, the highest
+value of an integer key the application numbers, read through the end of the btree index that leads
+with it, against its type's maximum; and `relation size`, the main fork's bytes against 2^32 - 1 blocks.
+A key that cannot be read is counted as not established and never written as a position.
+`pg_relation_size()` is called only where `relpages` already reaches the threshold, the relation was
+sampled before, or it was never vacuumed or analyzed, so a database of small tables costs no file
+system calls for them. The projection itself is unchanged except that a slope gives a date only once
+its samples span `limit_runway.min_span` (rate.md).
+
 ## What it does not do
 
 - It does not watch columns with no sequence (application-generated keys): there is nothing cheap to

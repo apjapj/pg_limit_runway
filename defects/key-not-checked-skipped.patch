@@ -1,0 +1,10 @@
+--- a/pg_limit_runway--0.9.0.sql
++++ b/pg_limit_runway--0.9.0.sql
+@@ -987,6 +987,7 @@
+       detail := format('not checked: %s (%s %s, numbered by the application)', kr.reason, kr.coltype, kr.key_kind);
+       unknowns := ARRAY[detail];
+       via := 'not read';
++      CONTINUE;
+       rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+       CONTINUE;
+     END IF;

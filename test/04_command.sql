@@ -23,12 +23,12 @@ SELECT plan(43);
 
 -- ---------------------------------------------------------------- the objects
 SELECT has_function('limit_runway_command', ARRAY['numeric'], 'limit_runway_command(numeric) exists');
-SELECT has_function('limit_runway_command_row', ARRAY['integer', 'text', 'text', 'timestamp with time zone', 'timestamp with time zone', 'numeric'],
+SELECT has_function('limit_runway_command_row', ARRAY['integer', 'text', 'text', 'timestamp with time zone', 'timestamp with time zone', 'numeric', 'numeric'],
                     'limit_runway_command_row(...) exists, the per-row derivation');
 SELECT ok(NOT has_function_privilege('public', 'limit_runway_command(numeric)', 'EXECUTE'),
           'the command list is not executable by PUBLIC, like the readers');
 SELECT ok(NOT has_function_privilege('public',
-            'limit_runway_command_row(integer,text,text,timestamptz,timestamptz,numeric)', 'EXECUTE'),
+            'limit_runway_command_row(integer,text,text,timestamptz,timestamptz,numeric,numeric)', 'EXECUTE'),
           'the internal derivation is closed to PUBLIC too');
 
 -- ---------------------------------------------------------------- fixtures, the kinds a transaction can build
@@ -160,15 +160,18 @@ SELECT is((SELECT count(*)::int FROM limit_runway_command(0) c
           0, 'no not-established finding is returned: a gap is not something to act on');
 SELECT is((SELECT count(*)::int FROM limit_runway_command(0)),
           (SELECT count(*)::int FROM limit_runway_findings(0)
-            WHERE state <> 'not established' AND kind <> 'locks' AND NOT (kind = 'partition' AND from_date IS NULL)),
+            WHERE state <> 'not established' AND kind NOT IN ('locks', 'relation size') AND NOT (kind = 'partition' AND from_date IS NULL)
+            AND NOT (kind = 'key' AND limit_value >= 9223372036854775807)),
           'the command list is exactly the findings that need action, so the two cannot drift');
 SELECT is((SELECT count(*)::int FROM limit_runway_command(0.5)),
           (SELECT count(*)::int FROM limit_runway_findings(0.5)
-            WHERE state <> 'not established' AND kind <> 'locks' AND NOT (kind = 'partition' AND from_date IS NULL)),
+            WHERE state <> 'not established' AND kind NOT IN ('locks', 'relation size') AND NOT (kind = 'partition' AND from_date IS NULL)
+            AND NOT (kind = 'key' AND limit_value >= 9223372036854775807)),
           'the same holds at the 0.5 default, which is not the same set as min_used 0');
 SELECT is((SELECT array_agg(object)::text FROM limit_runway_command(0)),
           (SELECT array_agg(object)::text FROM (SELECT object FROM limit_runway_findings(0)
-              WHERE state <> 'not established' AND kind <> 'locks' AND NOT (kind = 'partition' AND from_date IS NULL)
+              WHERE state <> 'not established' AND kind NOT IN ('locks', 'relation size') AND NOT (kind = 'partition' AND from_date IS NULL)
+            AND NOT (kind = 'key' AND limit_value >= 9223372036854775807)
               ORDER BY rank_class, until_date NULLS LAST, used_fraction DESC NULLS LAST, object) f),
           'the command list carries the findings order, not an arbitrary one');
 SELECT is((SELECT note FROM limit_runway_command(0) WHERE object = 'lr_c.events'),

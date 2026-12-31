@@ -323,7 +323,7 @@ declare -A FLOOR=(
   [README.md]=95 [INSTALL.md]=188 [SECURITY.md]=39 [CONTRIBUTING.md]=156
   [docs/act.md]=112 [docs/command.md]=185 [docs/how-it-was-built.md]=114 [docs/history.md]=127 [docs/level.md]=18
   [docs/ranking.md]=40 [docs/rate.md]=133 [docs/release-0.7.2-plan.md]=32
-  [docs/release-0.7.3.md]=33 [docs/release-0.8.0.md]=40 [docs/release.md]=152 [docs/script-install-route.md]=95
+  [docs/release-0.7.3.md]=33 [docs/release-0.8.0.md]=40 [docs/release-0.9.0.md]=40 [docs/release.md]=152 [docs/script-install-route.md]=95
   [scenarios/README.md]=48
 )
 for f in $DOCS_ALL; do

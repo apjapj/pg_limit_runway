@@ -15,16 +15,18 @@ BEGIN;
 CREATE EXTENSION IF NOT EXISTS pgtap;
 CREATE EXTENSION IF NOT EXISTS pg_limit_runway;
 \o
-SELECT plan(44);
+SELECT plan(46);
 
 SELECT has_view('limit_runway', 'the limit_runway view exists');
 SELECT has_function('limit_runway_findings', ARRAY['numeric', 'interval'], 'limit_runway_findings(numeric, interval) exists');
 SELECT has_function('limit_runway_text', ARRAY['numeric', 'interval'], 'limit_runway_text(numeric, interval) exists');
 SELECT columns_are('limit_runway',
   ARRAY['rank_class', 'rank_label', 'kind', 'object', 'current_value', 'limit_value', 'used_fraction',
-        'until_date', 'state', 'detail', 'then', 'unknowns', 'from_date'],
-  'limit_runway has the columns docs/ranking.md describes, including state, then and unknowns, and '
-  '0.4''s from_date, the last partition''s lower bound, appended so every earlier column keeps its place');
+        'until_date', 'state', 'detail', 'then', 'unknowns', 'from_date',
+        'rate_span', 'observed_at', 'read_via'],
+  'limit_runway has the columns docs/ranking.md describes, including state, then and unknowns, '
+  '0.4''s from_date, the last partition''s lower bound, and 0.9.0''s rate_span, observed_at and read_via, '
+  'appended so every earlier column keeps its place');
 -- 0.2: the sampler and the pruner write, so they are VOLATILE; 0.3: so are the two senders, which write
 -- state and NOTIFY; 0.8.0: so is the connection sampler. Nothing else is, and nothing runs as its owner. limit_runway_urgency() only reads,
 -- so it is STABLE and is not here.
@@ -66,6 +68,10 @@ SELECT setval(pg_get_serial_sequence('lr_test.cparent', 'a'), 2147483648);
 -- DEFAULT nextval() are excluded because the sequence path already watches them.
 CREATE TABLE lr_test.unwatched_pk (id int8 PRIMARY KEY, v text);
 CREATE TABLE lr_test.unwatched_uq (id int4 UNIQUE, v text);
+-- 0.9.0: a key the application numbers, near the int4 maximum, read through its unique index; and the
+-- second column of a composite key, which no index leads with, so it cannot be read without a scan.
+INSERT INTO lr_test.unwatched_uq VALUES (2000000000, 'x');
+CREATE TABLE lr_test.tenant_key (tenant int4, id int4, PRIMARY KEY (tenant, id));
 CREATE TABLE lr_test.serial_pk (id serial PRIMARY KEY);
 CREATE TABLE lr_test.default_seq_pk (id int4 PRIMARY KEY DEFAULT nextval('lr_test.past_seq'));
 -- An expired password.
@@ -111,10 +117,17 @@ SELECT is((SELECT state FROM f WHERE object = 'lr_test.cchild.a'), 'exhausted',
           'a composite foreign key is read pair by pair: its int4 child column against a bigint parent is exhausted');
 SELECT is((SELECT count(*)::int FROM f WHERE kind = 'foreign key' AND object LIKE 'lr_test.cchild.%'), 1,
           'and only that pair is a finding: the int4-to-int4 pair in the same key is not one');
-SELECT is((SELECT count(*)::int FROM limit_runway_unwatched() WHERE object = 'lr_test.unwatched_pk.id'), 1,
-          'a primary-key column with no sequence is listed as not watched');
-SELECT is((SELECT count(*)::int FROM limit_runway_unwatched() WHERE object = 'lr_test.unwatched_uq.id'), 1,
-          'a unique-index column with no sequence is listed too');
+SELECT is((SELECT count(*)::int FROM limit_runway_unwatched() WHERE object IN ('lr_test.unwatched_pk.id', 'lr_test.unwatched_uq.id')), 0,
+          '0.9.0: a key with no sequence and an index that leads with it is read, so it is no longer listed as not watched');
+SELECT is((SELECT reason FROM limit_runway_unwatched() WHERE object = 'lr_test.tenant_key.id'),
+          'no sequence, and not watched: no valid btree index leads with id, and the table is not scanned',
+          'the second column of a composite key, which no index leads with, is still listed, with the reason');
+SELECT is((SELECT state || ' ' || current_value || ' ' || read_via FROM f WHERE kind = 'key' AND object = 'lr_test.unwatched_uq.id'),
+          'no rate yet 2000000000 index lr_test.unwatched_uq_id_key',
+          'a key the application numbers is a finding past min_used, read through its index, and says which');
+SELECT is((SELECT state || ': ' || detail FROM f WHERE kind = 'key' AND object = 'lr_test.tenant_key.id'),
+          'not established: not checked: no valid btree index leads with id, and the table is not scanned (integer primary key, numbered by the application)',
+          'a key that cannot be read is never left out: it gets a not-established row naming why');
 SELECT is((SELECT count(*)::int FROM limit_runway_unwatched() WHERE object = 'lr_test.serial_pk.id'), 0,
           'a serial key is not listed: its sequence is watched');
 SELECT is((SELECT count(*)::int FROM limit_runway_unwatched() WHERE object = 'lr_test.default_seq_pk.id'), 0,
@@ -198,8 +211,8 @@ SELECT is((SELECT count(*)::int FROM (SELECT rank_class, lag(rank_class) OVER ()
 SELECT is((SELECT string_agg(p.proname, ',' ORDER BY p.proname) FROM pg_proc p JOIN pg_depend d ON d.objid = p.oid
             JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'pg_limit_runway'
            WHERE has_function_privilege('lr_test_nogrant', p.oid, 'EXECUTE')),
-          'limit_runway_project,limit_runway_projection,limit_runway_sequences',
-          'a role with no grants can run only the three helpers: the readers, the sampler and the pruner are closed');
+          'limit_runway_keys,limit_runway_min_span,limit_runway_project,limit_runway_projection,limit_runway_sequences',
+          'a role with no grants can run only the five helpers (0.9.0 adds keys and min_span): the readers, the sampler and the pruner are closed');
 SET ROLE lr_test_nogrant;
 SELECT throws_ok('SELECT * FROM limit_runway_text()', '42501', NULL, 'a role with no grants is refused');
 SELECT is((SELECT count(*)::int FROM limit_runway_sequences() WHERE NOT readable AND nv IS NOT NULL), 0,

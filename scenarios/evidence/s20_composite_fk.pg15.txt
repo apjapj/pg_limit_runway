@@ -21,6 +21,7 @@ checks
 
 what pg_limit_runway says
  [failing now] foreign key lr_scen.s20_c.a: lr_scen.s20_c.a (integer) can no longer reference new rows of lr_scen.s20_p: the parent key is at 2147483648, past 2147483647. Then: the limit is reached through the parent: lr_scen.s20_p.a is bigint.
+ [not established] key lr_scen.s20_p.b: not checked: no valid btree index leads with b, and the table is not scanned (integer primary key, numbered by the application).
  PASS finding for lr_scen.s20_c.a: exhausted (class 1), then %s20_p.a is bigint%
 
 the command the Act stage builds (limit_runway_command)

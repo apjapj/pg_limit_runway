@@ -19,7 +19,7 @@ CREATE EXTENSION IF NOT EXISTS pgtap;
 DROP EXTENSION IF EXISTS pg_limit_runway;
 CREATE EXTENSION pg_limit_runway VERSION '0.3.0';
 \o
-SELECT plan(17);
+SELECT plan(28);
 
 -- ---------------------------------------------------------------- before the update
 SELECT hasnt_function('limit_runway_command', ARRAY['numeric'],
@@ -38,11 +38,12 @@ ALTER EXTENSION pg_limit_runway UPDATE TO '0.5.2';
 \o /dev/null
 GRANT EXECUTE ON FUNCTION limit_runway_findings(numeric, interval) TO lr_up;
 \o
-ALTER EXTENSION pg_limit_runway UPDATE;
+-- Stop at 0.8.0: the 0.6.0 to 0.8.0 steps are additive, and 0.9.0 drops findings() again.
+ALTER EXTENSION pg_limit_runway UPDATE TO '0.8.0';
 
--- ---------------------------------------------------------------- after the update
+-- ---------------------------------------------------------------- after the update to 0.8.0
 SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'), '0.8.0',
-          'ALTER EXTENSION UPDATE reaches the version the control file declares');
+          'ALTER EXTENSION UPDATE TO 0.8.0 reaches 0.8.0');
 SELECT has_function('limit_runway_sample_connections', ARRAY['timestamp with time zone'],
                     'the 0.7.3 -> 0.8.0 update adds the connection sampler');
 SELECT ok(NOT has_function_privilege('public', 'limit_runway_sample_connections(timestamptz)', 'EXECUTE'),
@@ -78,6 +79,44 @@ SELECT ok(has_table_privilege('lr_up', 'limit_runway', 'SELECT')
 SELECT ok(pg_get_functiondef('limit_runway_findings(numeric,interval)'::regprocedure)
            LIKE '%pg_stat_lock%',
           'the upgrade installs the PostgreSQL 19 lock-statistics branch in limit_runway_findings()');
+
+-- ---------------------------------------------------------------- 0.8.0 -> 0.9.0
+-- findings() gains three columns, so it, the view and the text function are dropped and recreated. A
+-- grant on limit_runway_rate() must survive (pg_config_risk reads it), and one on findings() must not.
+\o /dev/null
+GRANT EXECUTE ON FUNCTION limit_runway_findings(numeric, interval) TO lr_up;
+GRANT EXECUTE ON FUNCTION limit_runway_rate(text, text) TO lr_up;
+\o
+-- A view of the caller's own on limit_runway stops the update by name, before anything changes.
+\o /dev/null
+CREATE VIEW lr_mine AS SELECT kind, object FROM limit_runway;
+\o
+SELECT throws_like('ALTER EXTENSION pg_limit_runway UPDATE',
+                   '%these depend on them: view lr_mine%',
+                   'a dependent view stops the 0.9.0 update, named');
+SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'), '0.8.0',
+          'and nothing changed: still 0.8.0');
+\o /dev/null
+DROP VIEW lr_mine;
+\o
+ALTER EXTENSION pg_limit_runway UPDATE;
+SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'), '0.9.0',
+          'ALTER EXTENSION UPDATE reaches the version the control file declares');
+SELECT has_column('limit_runway', 'rate_span', 'the recreated view carries rate_span');
+SELECT has_column('limit_runway', 'read_via', 'and read_via');
+SELECT has_column('limit_runway', 'observed_at', 'and observed_at');
+SELECT ok(NOT has_function_privilege('lr_up', 'limit_runway_findings(numeric,interval)', 'EXECUTE'),
+          'the DROP of findings() took the monitor role''s grant, as the update''s WARNING says');
+SELECT ok(has_function_privilege('lr_up', 'limit_runway_rate(text,text)', 'EXECUTE'),
+          'limit_runway_rate() keeps its row type, so its grant survives');
+SELECT ok(NOT has_function_privilege('public', 'limit_runway_findings(numeric,interval)', 'EXECUTE')
+          AND NOT has_function_privilege('public', 'limit_runway_text(numeric,interval)', 'EXECUTE'),
+          'the recreated readers are closed to PUBLIC');
+SELECT ok(NOT has_function_privilege('public',
+            'limit_runway_command_row(integer,text,text,timestamptz,timestamptz,numeric,numeric)', 'EXECUTE'),
+          'the recreated internal Act helper is closed to PUBLIC');
+SELECT ok(pg_get_functiondef('limit_runway_projection(text,text)'::regprocedure) LIKE '%min_span%',
+          'the update installs the minimum-span rule in the projection');
 
 SELECT * FROM finish();
 ROLLBACK;

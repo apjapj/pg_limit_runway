@@ -1,0 +1,25 @@
+
+what limit_runway_keys() reads
+ object | key_kind | coltype | index_name | max_value | read | reason
+ lr_scen.s24_events.id | primary key | bigint | lr_scen.s24_events_pkey | 100 | t |
+ lr_scen.s24_lines.id | primary key | integer | | | f | no valid btree index leads with id, and the table is not scanned
+ lr_scen.s24_lines.order_id | primary key | integer | lr_scen.s24_lines_pkey | 1 | t |
+ lr_scen.s24_orders.id | primary key | integer | lr_scen.s24_orders_pkey | 2000000000 | t |
+(4 rows)
+
+
+what pg_limit_runway says
+ [no rate yet] key lr_scen.s24_orders.id: 147483647 of 2147483647 values left above the highest key, 2000000000 (integer primary key, numbered by the application). Then: the application numbers this key, so its own scheme decides the next value: the count assumes keys keep rising from the highest one.
+ [not established] key lr_scen.s24_lines.id: not checked: no valid btree index leads with id, and the table is not scanned (integer primary key, numbered by the application).
+
+checks
+ PASS finding for lr_scen.s24_orders.id: no rate yet (class 3), then %the application numbers this key%
+ PASS read through the primary-key index, and says so
+ PASS finding for lr_scen.s24_lines.id: not established (class 5), unknowns %no valid btree index leads with id%
+ PASS the key that was not read says read_via 'not read'
+ PASS finding for lr_scen.s24_events.id: none
+ PASS limit_runway_unwatched() lists only the key it cannot read
+ PASS the command widens the int4 key
+
+expected finding
+ s24_orders.id: 93% used, no rate yet, read through its index. s24_lines.id: not checked, with the reason.
