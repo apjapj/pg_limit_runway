@@ -1,0 +1,7 @@
+
+idle_replication_slot_timeout does not exist before PostgreSQL 18
+ PASS the setting is absent on this major
+ PASS finding for lr_scen_idle: not established (class 5), unknowns %the limit is the disk holding pg_wal%
+
+expected finding
+ before 18 nothing invalidates an idle slot by time: the disk is the limit, as in s8.

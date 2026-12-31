@@ -1,0 +1,17 @@
+--- a/pg_limit_runway--0.10.0.sql
++++ b/pg_limit_runway--0.10.0.sql
+@@ -525,13 +525,7 @@
+     attname := r.col; key_kind := r.kk; coltype := r.ct; typmax := r.tmax; index_name := r.idx;
+     max_value := NULL; read_at := NULL; reason := NULL; not_counter := NULL;
+     readable := has_schema_privilege(r.nspname, 'USAGE') AND has_column_privilege(r.relid, r.attnum, 'SELECT');
+-    IF r.width > 1 AND r.key_ord > 1 THEN
+-      -- 0.9.1: a later column of a composite key. The key is the combination, so this column may
+-      -- repeat, restart per leading value or hold a hash, and its highest value is no count of
+-      -- anything. Catalog only, so it is the same whether or not p_read.
+-      not_counter := format('a later column of the composite %s (%s), so its values need not rise; an id numbered this way is not watched',
+-                            r.kk, r.col_list);
+-    ELSIF r.idx IS NULL THEN
++    IF r.idx IS NULL THEN
+       reason := format('no valid btree index leads with %I, and the table is not scanned', r.col);
+     ELSIF NOT readable THEN
+       reason := format('this role cannot read %I.%I', r.nspname, r.relname);

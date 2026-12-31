@@ -1,0 +1,9 @@
+id=time-budget-ignored
+class=performance
+found=the daily check's busy-catalog target (20,000 tables, pgbench running, slow disks during checkpoints), 2026-12-31
+fixed=0.10.0
+test=test/15_time_budget.sql
+detail=0.9.1 had no time budget: on a slow disk a call could outrun the caller's statement_timeout,
+       and the timeout cancelled the whole answer, every kind with it. 0.10.0 stops the optional
+       per-relation reads at limit_runway_time_budget() and says what it left. This patch gives a
+       deadline that never comes, and test/15 must fail.

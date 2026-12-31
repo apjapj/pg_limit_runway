@@ -1,0 +1,17 @@
+ lock table size: 7872 entries (max_locks_per_transaction 64)
+
+what pg_limit_runway says, with 60% held
+ lock table server: peak, 60% or more of 7872
+
+checks
+ PASS one 'lock table' row for the server, a sampled peak of at least 60% of the size, class 4
+ PASS the then names the holding session
+ PASS the command doubles max_locks_per_transaction, and needs a restart
+
+what actually happens when it fills
+ a new connection while it is full: refused: out of shared memory
+ PASS a new connection was refused with out of shared memory while the table was full
+ PASS afterwards the peak row is still there, and the server answers
+
+expected finding
+ lock table / server: a peak of 60% or more, class 4; when it fills, new connections fail with out of shared memory.

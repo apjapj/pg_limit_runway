@@ -1,0 +1,44 @@
+# PGXN distribution metadata that is not generated from the release.
+#
+# Release fields (name, version, abstract, provides) come from the .control file and the tag.
+# These are the stable identity fields, reviewed once and reused by every release.
+maintainer = "Piotr Adamiak <maintainer@slonik.vip>"
+license = "postgresql"
+postgresql = "14.0.0"
+# PGXN release status, stated rather than left to the default (the maintainer, 2026-12-26).
+release_status = "stable"
+# Topic tags shown on the PGXN page and in its tag cloud; required by pgxn-meta.py.
+tags = ["limits", "wraparound", "capacity planning", "monitoring", "administration", "incident response"]
+
+[resources]
+homepage = "https://github.com/apjapj/pg_limit_runway"
+bugtracker = "https://github.com/apjapj/pg_limit_runway/issues"
+repository = "https://github.com/apjapj/pg_limit_runway.git"
+web = "https://github.com/apjapj/pg_limit_runway"
+
+# What PGXN shows as documentation. Source, test and CI files stay in the archive for people who
+# build and test from it, but are hidden from the documentation list and search.
+[no_index]
+directory = [".github", "ci", "defects", "scenarios", "scripts", "test"]
+file = ["CONTRIBUTING.md", "docs/how-it-was-built.md", "docs/command.md", "docs/level.md"]
+
+# Internal records that do not ship in the PGXN archive at all. They stay in the repository.
+[archive]
+leave_out = [
+  ".github/ISSUE_TEMPLATE/",
+  ".github/pull_request_template.md",
+  "docs/release.md",
+  "docs/release-0.7.2-plan.md",
+  "docs/release-0.7.3.md",
+  "docs/release-0.8.0.md",
+  "docs/release-0.9.0.md",
+  "docs/release-0.9.1.md",
+  "docs/release-0.10.0.md",
+  # The replication topology job runs on the internal forge only: its scripts read internal
+  # definitions, so they ship in neither the public commit nor the archive.
+  "ci/replication-job.sh",
+  "ci/replication.sh",
+  "ci/replication-standby.sql",
+  # A glob, so this public file does not spell the internal runner's name.
+  "scripts/topology-*.py",
+]

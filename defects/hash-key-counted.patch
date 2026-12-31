@@ -1,0 +1,11 @@
+--- a/pg_limit_runway--0.10.0.sql
++++ b/pg_limit_runway--0.10.0.sql
+@@ -578,7 +578,7 @@
+       -- still read as a counter.
+       IF reason IS NULL AND cardinality(top) = 4 THEN
+         gaps := ARRAY[top[1] - top[2], top[2] - top[3], top[3] - top[4]];
+-        IF gaps[1] > 10 AND gaps[2] > 10 AND gaps[3] > 10
++        IF false AND gaps[1] > 10 AND gaps[2] > 10 AND gaps[3] > 10
+            AND NOT (gaps[1] = gaps[2] AND gaps[2] = gaps[3])
+            AND (r.est_rows < 0 OR r.est_rows < (top[1] - lowest + 1) / 1000) THEN
+           not_counter := format('its values are spread like a hash, random or time-based number, not handed out one by one: '
