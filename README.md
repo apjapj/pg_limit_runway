@@ -3,13 +3,13 @@
 [![CI](https://github.com/apjapj/pg_limit_runway/actions/workflows/ci.yml/badge.svg)](https://github.com/apjapj/pg_limit_runway/actions/workflows/ci.yml)
 [![Licence: PostgreSQL](https://img.shields.io/badge/licence-PostgreSQL-blue.svg)](LICENSE)
 
-**What will break next.** Every hard limit in the database, and the date each one is reached.
+**Which hard limit will we hit next, and when?** Every hard limit in the database, and the date each one is reached.
 
-![Terminal output of pg_limit_runway on PostgreSQL 18: a sequence at 93% of the integer limit with its projected run-out date, a partitioned table whose last partition ends on a known date, and the ALTER TABLE ... TYPE bigint fix with its cost.](https://github.com/apjapj/pg_incident_watch/raw/main/images/pg_limit_runway.png)
+![Terminal output of pg_limit_runway 0.9.0 on PostgreSQL 18: a sequence at 93% of the integer limit with a run-out date from two days of samples, a key the application numbers at 99.7% with no date, a partitioned table whose last partition ends on a known date, and the ALTER TABLE ... TYPE bigint fix for the key with its cost.](https://github.com/apjapj/pg_incident_watch/raw/main/images/pg_limit_runway.png)
 
 Part of [pg_incident_watch](https://github.com/apjapj/pg_incident_watch). Pure SQL, `CREATE EXTENSION pg_limit_runway`, no
-restart, no `shared_preload_libraries`. Status: **0.8.0**, with history, projected
-dates, alerting and the statements to act on them, tested on PostgreSQL 14 to 19, where 19.0 is the
+restart, no `shared_preload_libraries`. Status: **0.9.0**, with history, projected
+dates (from at least a day of samples, by default), alerting and the statements to act on them, tested on PostgreSQL 14 to 19, where 19.0 is the
 newest PostgreSQL major (`19.0`). Connection headroom is the peak over the last 7 days once the
 minute sampler runs. On PostgreSQL 18 and later an idle slot gets the date
 `idle_replication_slot_timeout` invalidates it. On PostgreSQL 19 and later an optional lock fast-path
@@ -70,6 +70,10 @@ pg_limit_runway is one of a family of small, pure-SQL PostgreSQL extensions. Eac
 | [pg_slow_cause](https://github.com/apjapj/pg_slow_cause) | What in this plan is making the query slow? |
 | [pg_wal_pressure](https://github.com/apjapj/pg_wal_pressure) | Why is WAL piling up? |
 | [pg_lag_cause](https://github.com/apjapj/pg_lag_cause) | Why is the standby behind? |
+| [pg_upgrade_ready](https://github.com/apjapj/pg_upgrade_ready) | What will break when I upgrade? |
+| [pg_privilege_drift](https://github.com/apjapj/pg_privilege_drift) | Who can do more than they should? |
+| [pg_connection_cause](https://github.com/apjapj/pg_connection_cause) | Who is using all the connections? |
+| [pg_corruption_scope](https://github.com/apjapj/pg_corruption_scope) | What is damaged, and how far does it go? |
 
 The current list, the shared alert format and the reference listener are in [pg_incident_watch](https://github.com/apjapj/pg_incident_watch). That repository also has the script that installs the extensions together in one database and runs their tests.
 <!-- END family section -->
@@ -93,6 +97,9 @@ limit and reports when each will be reached, soonest first.
 | **Connection headroom** | New connections are refused | `max_connections`, `superuser_reserved_connections`, `reserved_connections` (PG 16+), per-role `rolconnlimit`, per-database `datconnlimit`, `pg_stat_activity`; reported as the peak over the last 7 days once `limit_runway_sample_connections()` runs every minute |
 | **Lock-table fast-path overflow (PostgreSQL 19+)** | Relation locks that do not fit the per-backend fast-path slots spill into the shared lock table, where many locks can exhaust it | `pg_stat_lock.fastpath_exceeded`, `waits`, `wait_time` and `max_locks_per_transaction`; the view exists only on 19 and later, so 14 to 18 produce no lock finding |
 | **Role passwords about to expire** | Logins fail | `pg_roles.rolvaliduntil` |
+| **Integer keys the application numbers** (0.9.0) | The next higher key does not fit the column | Primary-key and unique `int2`/`int4`/`int8` columns with no sequence: the highest value, read through the end of a valid btree index that leads with the column (one leaf page, never a table scan). A key with no such index, or that the role cannot read, gets its own "not established" row saying so |
+| **Relation size** (0.9.0) | A table, index, materialized view or TOAST table cannot pass 2^32 - 1 blocks (32 TB at 8 kB); each partition is its own relation | `pg_relation_size(oid, 'main')`, called only where `pg_class.relpages` reaches 1% of the limit or the relation was never vacuumed or analyzed |
+| **Replication slots, WAL senders, prepared transactions** (0.9.0) | A new slot, standby, base backup or `PREPARE TRANSACTION` is refused | Counts from `pg_replication_slots`, `pg_stat_get_wal_senders()` and `pg_prepared_xacts` against `max_replication_slots`, `max_wal_senders` and `max_prepared_transactions` (no row when a setting is 0) |
 
 ### What it does not watch
 
@@ -100,9 +107,10 @@ Stated here so a gap is not mistaken for a pass. None of these produces a findin
 nothing at all; the one exception is the MultiXact member-space figure, which produces a "not
 established" row that names what was hidden.
 
-- **Columns with no sequence** (application-generated keys). There is nothing cheap to sample, and
-  a `max(id)` without a leading index is a table scan. They are listed by
-  `limit_runway_unwatched()`, with the key kind and the reason, rather than silently skipped.
+- **Keys with no sequence and no index that leads with them** (for example the second column of a
+  composite key). Reading their highest value would be a table scan. Since 0.9.0 every other key with
+  no sequence is read through its index; these get a "not established" finding each, and are listed
+  by `limit_runway_unwatched()` with the reason, rather than silently skipped.
 - **Non-time partition keys.** A partitioned table whose key is not a time range is skipped rather
   than guessed at.
 - **Disk space.** Not readable from SQL without file access, so it is out of scope.

@@ -85,6 +85,17 @@ From 0.7.3: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.8.0';`. It replaces th
 adds `limit_runway_sample_connections()`. `CREATE OR REPLACE` keeps every existing grant; the new
 sampler is closed to `PUBLIC`, so grant it as in the next section.
 
+From 0.8.0: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.9.0';`. `limit_runway_findings()` gains three
+columns (`rate_span`, `observed_at`, `read_via`), so, as in the 0.3.0 step, it is dropped and recreated
+with the `limit_runway` view and `limit_runway_text()`, and their grants go with them. The internal
+`limit_runway_command_row()` gains an argument and is recreated too. The update prints a `WARNING` with
+the exact `GRANT` to re-issue for every role that held one; run those after it. It does not re-issue
+them itself, because a grant made inside an extension script counts as the extension's own and a dump
+and restore would lose it. A view or function of yours that depends on `limit_runway` or
+`limit_runway_findings()` stops the update before anything changes, and the error names it: drop it,
+update, recreate it. `limit_runway_rate()`, `limit_runway_unwatched()`, `limit_runway_sample()` and
+`limit_runway_command()` keep their row types and their grants.
+
 ## Sampling, for dates (0.2)
 
 A projected date needs samples. Schedule the sampler hourly, as a role with the grants in the next
@@ -100,6 +111,14 @@ GRANT DELETE ON limit_runway_history TO sampler;
 SELECT cron.schedule('limit_runway_sample', '0 * * * *', 'SELECT * FROM limit_runway_sample()');
 SELECT cron.schedule('limit_runway_prune',  '30 3 * * *', 'SELECT limit_runway_prune()');
 ```
+
+### How much history a date needs (0.9.0)
+
+A projected date is given only once the samples behind it span `limit_runway.min_span`, default
+`1 day`. Until then a finding goes by the share of the limit used and says when its first date can
+come. Set it per database or per role like any custom setting, for example
+`ALTER DATABASE app SET limit_runway.min_span = '3 days';`. A longer minimum gives fewer false dates
+and later warnings; `0` gives back the 0.8.0 behaviour of a date from any two samples.
 
 ### Connection peaks (0.8.0)
 
@@ -149,7 +168,7 @@ GRANT EXECUTE ON FUNCTION limit_runway_findings(numeric, interval),
                           limit_runway_text(numeric, interval) TO monitoring;
 -- to run the statements the Act stage returns (paste them, or SELECT command ... \gexec):
 GRANT EXECUTE ON FUNCTION limit_runway_command(numeric),
-                          limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric),
+                          limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric, numeric),
                           limit_runway_urgency(integer, timestamptz, numeric, interval) TO monitoring;
 GRANT pg_read_all_stats TO monitoring;       -- connection counts (pg_monitor includes it)
 GRANT SELECT ON limit_runway_history TO monitoring;   -- rates and projected dates (0.2)
@@ -174,10 +193,12 @@ What each one is for, and what the role gets without it:
 | `SELECT ON limit_runway_history` (0.2) | rates and projected dates are fitted to the samples | one row, rates "not established", and 0.1's findings otherwise |
 | `SELECT` on sequences | reading a sequence's position (its `last_value` and `is_called`) needs it | one row naming the sequences it cannot read, "not established" |
 | `SELECT` on tables, and `USAGE` on their schema | whether a sequence is behind its data is read from the column's index, and whether a DEFAULT partition holds rows from the partition: both are reads of the table | one row naming those columns, and a note on the partition, "not established" |
+| `SELECT` on a key column the application numbers (0.9.0) | its highest value is read through the btree index that leads with it | a "not established" row for that key, naming the table |
 | superuser, or `EXECUTE ON FUNCTION pg_ls_dir(text)` | to count MultiXact member segment files | member space "not established". With it, still "not established" in 0.1, which counts the files but does not compute the limit, so the grant is not worth making for 0.1 |
 
-**Three helpers are open.** `limit_runway_sequences()`, `limit_runway_projection()` and
-`limit_runway_project()` keep the default `EXECUTE` for `PUBLIC`: `limit_runway_findings()` calls them
+**Five helpers are open.** `limit_runway_sequences()`, `limit_runway_projection()`,
+`limit_runway_project()`, and since 0.9.0 `limit_runway_keys()` and `limit_runway_min_span()`, keep the
+default `EXECUTE` for `PUBLIC`: `limit_runway_findings()` calls them
 with its caller's rights, so a role granted the readers must be able to call them, and an update from
 0.1 must not take that away. They show nothing beyond the caller's own privileges: a sequence it cannot
 read comes back with no figures, and the history is behind its own `SELECT` grant. `limit_runway_command()`
@@ -196,7 +217,9 @@ space and the tables it cannot read; a role with the grants but without `pg_read
 connections "not established" and no counts.
 
 Nothing else is needed. `pg_class`, `pg_sequence`, `pg_partitioned_table`, `pg_database`, `pg_roles` and
-`pg_replication_slots` are readable by any role.
+`pg_replication_slots` are readable by any role, and so, for 0.9.0's counts and sizes, are
+`pg_prepared_xacts`, `pg_stat_get_wal_senders()` and `pg_relation_size()` (measured as a role with no
+grants on 14 and 19: the WAL sender count and other owners' relation sizes come back in full).
 
 ## Grants for an alerter role
 

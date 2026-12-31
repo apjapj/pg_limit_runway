@@ -21,7 +21,34 @@ CREATE TABLE public.limit_runway_script_install (
     route          text NOT NULL DEFAULT 'script',
     previous_version text
 );
-/* pg_limit_runway--0.8.0.sql
+/* pg_limit_runway--0.9.0.sql
+ *
+ * Which hard limit will we hit next, and when?
+ *
+ * 0.9.0 stops dating a limit from too little history. 0.8.0 gave a projected date from any two samples,
+ * and in a lab two samples taken two seconds apart dated a limit "tomorrow", which the alerts then
+ * ranked as under a day. No date is given now until the samples behind a slope span
+ * limit_runway.min_span (default 1 day); until then a finding goes by the share of the limit used, and
+ * its detail says when its first date can come. Every path that gives a date reads the same rule:
+ * limit_runway_findings(), the view, limit_runway_text(), the alerts, the commands' tiers and
+ * limit_runway_rate(), whose rate_source is 'too short' meanwhile.
+ *
+ * limit_runway_findings() gains three columns after from_date: rate_span, the time the samples behind
+ * a projected date cover; observed_at, when current_value was read; read_via, how a value that needs a
+ * table read was read. And four kinds of limit are new:
+ *   key                    an integer primary-key or unique column the application numbers (no
+ *                          sequence), read through the end of the btree index that leads with it; one
+ *                          not-established row per key that has no such index or no grant
+ *   relation size          a table, index, materialized view or TOAST table against 2^32 - 1 blocks
+ *                          (32 TB at 8 kB), each partition on its own
+ *   replication slots,     server-wide counts against max_replication_slots, max_wal_senders and
+ *   wal senders,           max_prepared_transactions, object 'server'
+ *   prepared transactions
+ * limit_runway_sample() records keys and relation sizes from the same threshold as sequences.
+ * Existing kinds and object names are unchanged.
+ *
+ *
+ * 0.8.0
  *
  * 0.8.0 reports connection headroom as a peak and dates idle slots. limit_runway_sample_connections(),
  * meant to run every minute, records client connection counts for the server and for every role and
@@ -266,11 +293,160 @@ COMMENT ON FUNCTION public.limit_runway_sequences() IS
   'column''s. Shared by limit_runway_findings() and limit_runway_sample(). A sequence the caller '
   'cannot read, or that is locked, has readable or locked set and no figures.';
 
+-- ---------------------------------------------------------------- keys without a sequence (0.9.0)
+-- An integer primary-key or unique column with no owned sequence and no nextval() default is numbered
+-- by the application, and 0.8.0 only listed it in limit_runway_unwatched(). Its highest value is one
+-- leaf page away when a valid, non-partial btree index leads with the column: ORDER BY ... DESC LIMIT 1
+-- reads the end of that index, however large the table. Without such an index the read would be a
+-- table scan, which a monitor does not do, so the key comes back with a reason instead of a value.
+-- A partition is not listed on its own: its parent's key covers it, and reading the parent reads every
+-- partition's index end. The one place these keys are found and read, so limit_runway_findings(),
+-- limit_runway_sample() and limit_runway_unwatched() agree. With p_read false nothing is read and the
+-- reasons come from the catalogs and the caller's grants alone.
+CREATE FUNCTION public.limit_runway_keys(p_read boolean DEFAULT true)
+RETURNS TABLE (
+  object      text,
+  tbl_oid     oid,
+  tbl_schema  name,
+  tbl_name    name,
+  attname     name,
+  key_kind    text,
+  coltype     text,
+  typmax      numeric,
+  index_name  text,
+  readable    boolean,
+  max_value   numeric,
+  read_at     timestamptz,
+  reason      text
+)
+LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, pg_temp
+SET lock_timeout = '1s'
+AS $fn$
+#variable_conflict use_column
+DECLARE
+  r record;
+BEGIN
+  FOR r IN
+    -- One row per integer column in a primary key or unique index. Included columns of a covering
+    -- unique index are not key columns, hence the indnkeyatts bound; expression indexes are skipped
+    -- because their key is not a column.
+    WITH key_cols AS (
+      SELECT con.conrelid, u.attnum,
+             CASE con.contype WHEN 'p' THEN 'primary key' ELSE 'unique constraint' END AS key_kind
+        FROM pg_constraint con, unnest(con.conkey) AS u(attnum)
+       WHERE con.contype IN ('p', 'u')
+      UNION ALL
+      SELECT i.indrelid, kk.attnum, 'unique index'
+        FROM pg_index i
+        CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS kk(attnum, ord)
+       WHERE i.indisunique AND i.indpred IS NULL AND i.indexprs IS NULL
+         AND kk.ord <= i.indnkeyatts
+    ),
+    cols AS (
+      SELECT DISTINCT ON (conrelid, attnum) conrelid, attnum, key_kind
+        FROM key_cols
+       ORDER BY conrelid, attnum, (key_kind = 'primary key') DESC, key_kind
+    )
+    SELECT format('%I.%I.%I', n.nspname, c.relname, a.attname) AS obj,
+           c.oid AS relid, n.nspname, c.relname, a.attname AS col, a.attnum, kc.key_kind AS kk,
+           format_type(a.atttypid, NULL) AS ct,
+           CASE a.atttypid WHEN 'int2'::regtype THEN 32767::numeric
+                           WHEN 'int4'::regtype THEN 2147483647::numeric
+                           ELSE 9223372036854775807::numeric END AS tmax,
+           (SELECT ic.oid::regclass::text
+              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid JOIN pg_am am ON am.oid = ic.relam
+             WHERE i.indrelid = c.oid AND i.indkey[0] = a.attnum AND am.amname = 'btree'
+               AND i.indpred IS NULL AND i.indisvalid
+             ORDER BY i.indisunique DESC, ic.relpages, ic.oid LIMIT 1) AS idx
+      FROM cols kc
+      JOIN pg_class c     ON c.oid = kc.conrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = kc.attnum
+     WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
+       AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+       AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
+       AND a.attnum > 0 AND NOT a.attisdropped
+       -- An owned sequence, including an identity column, is watched by limit_runway_sequences().
+       AND NOT EXISTS (
+         SELECT 1
+           FROM pg_depend d
+           JOIN pg_class sq ON sq.oid = d.objid AND sq.relkind = 'S'
+          WHERE d.classid = 'pg_class'::regclass
+            AND d.refclassid = 'pg_class'::regclass
+            AND d.refobjid = c.oid AND d.refobjsubid = a.attnum
+            AND d.deptype IN ('a', 'i'))
+       -- A nextval() default has no dependency, but the sequence path already watches it.
+       AND NOT EXISTS (
+         SELECT 1 FROM pg_attrdef ad
+          WHERE ad.adrelid = c.oid AND ad.adnum = a.attnum
+            AND pg_get_expr(ad.adbin, ad.adrelid) ILIKE 'nextval(%')
+     ORDER BY 1
+  LOOP
+    object := r.obj; tbl_oid := r.relid; tbl_schema := r.nspname; tbl_name := r.relname;
+    attname := r.col; key_kind := r.kk; coltype := r.ct; typmax := r.tmax; index_name := r.idx;
+    max_value := NULL; read_at := NULL; reason := NULL;
+    readable := has_schema_privilege(r.nspname, 'USAGE') AND has_column_privilege(r.relid, r.attnum, 'SELECT');
+    IF r.idx IS NULL THEN
+      reason := format('no valid btree index leads with %I, and the table is not scanned', r.col);
+    ELSIF NOT readable THEN
+      reason := format('this role cannot read %I.%I', r.nspname, r.relname);
+    ELSIF p_read THEN
+      BEGIN
+        EXECUTE format('SELECT %I::numeric FROM %I.%I WHERE %I IS NOT NULL ORDER BY %I DESC LIMIT 1',
+                       r.col, r.nspname, r.relname, r.col, r.col) INTO max_value;
+        read_at := clock_timestamp();
+      EXCEPTION WHEN lock_not_available THEN
+        reason := format('%I.%I is locked', r.nspname, r.relname);
+      END;
+    END IF;
+    RETURN NEXT;
+  END LOOP;
+END
+$fn$;
+
+COMMENT ON FUNCTION public.limit_runway_keys(boolean) IS
+  'Integer primary-key and unique columns with no sequence: numbered by the application. For each, the '
+  'btree index that leads with it, and, read through that index''s end, the highest value and when it '
+  'was read. reason says why a key was not read: no such index (the table is never scanned), no grant, '
+  'or a lock. Partitions are covered by their parent. Shared by limit_runway_findings(), '
+  'limit_runway_sample() and limit_runway_unwatched().';
+
+-- ---------------------------------------------------------------- the minimum sampling span (0.9.0)
+-- A rate fitted to two samples two seconds apart gave a date "tomorrow" in 0.8.0, and the alerts ranked
+-- it under a day. No date is given now until the samples behind a rate cover limit_runway.min_span,
+-- default 1 day; until then the finding goes by the share of the limit used, as one with no rate does.
+-- Read in one place, so every path that gives a date (findings, the alerts, the commands' tiers,
+-- limit_runway_rate()) applies the same rule. A value that is not an interval of zero or more falls back
+-- to the default and says so, rather than failing the call (the rule limit_runway.peak_window follows).
+CREATE FUNCTION public.limit_runway_min_span(OUT min_span interval, OUT bad_value text)
+LANGUAGE plpgsql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+BEGIN
+  BEGIN
+    min_span := coalesce(nullif(current_setting('limit_runway.min_span', true), '')::interval, interval '1 day');
+    IF min_span < interval '0' THEN
+      bad_value := current_setting('limit_runway.min_span', true); min_span := interval '1 day';
+    END IF;
+  EXCEPTION WHEN data_exception THEN
+    bad_value := current_setting('limit_runway.min_span', true); min_span := interval '1 day';
+  END;
+END
+$fn$;
+
+COMMENT ON FUNCTION public.limit_runway_min_span() IS
+  'The minimum time the samples behind a rate must cover before it gives a date: limit_runway.min_span, '
+  'default 1 day. bad_value is the setting when it is not an interval of zero or more, and the default '
+  'is used.';
+
 -- ---------------------------------------------------------------- the rate, from the newest epoch
 -- rate.md's rules, as one query per series: only the newest epoch; the slope over the last 7 days of it
 -- beside the slope over the last 24 hours; the date from the NEWEST sample's position and limit. A
 -- series with one sample has no rate, and one whose position has not moved has a rate of zero, which
 -- the caller reports as "not moving", not as a date.
+-- 0.9.0: each slope carries the time its two samples span, and gives a date only when that span reaches
+-- limit_runway.min_span. The slopes themselves are still returned, so a reader can see the rate so far.
 CREATE FUNCTION public.limit_runway_projection(p_kind text, p_object text)
 RETURNS TABLE (
   samples          bigint,
@@ -283,10 +459,15 @@ RETURNS TABLE (
   rate_24h         numeric,
   until_7d         timestamptz,
   until_24h        timestamptz,
-  average_gap      interval
+  average_gap      interval,
+  -- 0.9.0, appended so every earlier column keeps its position.
+  span_7d          interval,
+  span_24h         interval,
+  min_span         interval,
+  min_span_bad     text,
+  first_date_at    timestamptz
 )
 LANGUAGE sql STABLE
--- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
 SET search_path = pg_catalog, pg_temp
 AS $$
   WITH k AS (
@@ -310,40 +491,55 @@ AS $$
     SELECT seg.* FROM seg, n WHERE seg.sampled_at >= n.sampled_at - interval '24 hours' * 1.1
                                AND seg.sampled_at < n.sampled_at
      ORDER BY seg.sampled_at LIMIT 1
+  ), m AS (
+    SELECT * FROM public.limit_runway_min_span()
   ), r AS (
     SELECT n.sampled_at AS at, n.position AS pos, n.limit_value AS lim,
            (n.position - w7.position)
              / nullif(extract(epoch FROM n.sampled_at - w7.sampled_at) / 86400, 0)   AS r7,
            (n.position - w24.position)
-             / nullif(extract(epoch FROM n.sampled_at - w24.sampled_at) / 86400, 0)  AS r24
+             / nullif(extract(epoch FROM n.sampled_at - w24.sampled_at) / 86400, 0)  AS r24,
+           n.sampled_at - w7.sampled_at  AS sp7,
+           n.sampled_at - w24.sampled_at AS sp24
       FROM n LEFT JOIN w7 ON true LEFT JOIN w24 ON true
   )
   SELECT s.c, k.e, s.mn, r.at, r.pos, r.lim, r.r7, r.r24,
-         CASE WHEN r.r7  > 0 THEN r.at + (greatest(r.lim - r.pos, 0) / r.r7)  * interval '1 day' END,
-         CASE WHEN r.r24 > 0 THEN r.at + (greatest(r.lim - r.pos, 0) / r.r24) * interval '1 day' END,
-         CASE WHEN s.c > 1 THEN (s.mx - s.mn) / (s.c - 1) END
-    FROM r, s, k
+         CASE WHEN r.r7  > 0 AND r.sp7  >= m.min_span
+              THEN r.at + (greatest(r.lim - r.pos, 0) / r.r7)  * interval '1 day' END,
+         CASE WHEN r.r24 > 0 AND r.sp24 >= m.min_span
+              THEN r.at + (greatest(r.lim - r.pos, 0) / r.r24) * interval '1 day' END,
+         CASE WHEN s.c > 1 THEN (s.mx - s.mn) / (s.c - 1) END,
+         r.sp7, r.sp24, m.min_span, m.bad_value,
+         -- When the 7-day slope can first give a date if sampling goes on: the oldest sample of the epoch
+         -- plus the minimum span. NULL when the minimum is longer than the 7-day window can ever cover.
+         CASE WHEN m.min_span <= interval '7 days' * 1.1 THEN s.mn + m.min_span END
+    FROM r, s, k, m
 $$;
 
 COMMENT ON FUNCTION public.limit_runway_projection(text, text) IS
   'The rate of one series from limit_runway_history, within its newest epoch only: samples, the 7-day '
-  'and 24-hour slopes per day, and the dates each gives from the newest sample. No rows when the '
-  'series has never been sampled.';
+  'and 24-hour slopes per day, the time each slope spans, and the dates each gives from the newest '
+  'sample. Since 0.9.0 a slope gives a date only when its span reaches limit_runway.min_span (default '
+  '1 day); first_date_at is when the 7-day slope first can. No rows when the series has never been '
+  'sampled.';
 
--- The projection as a finding: the state, the date that ranks it, and the words appended to the detail.
--- One definition, used for every kind the sampler records, so a sequence and an xid age are projected
--- and worded by the same rules.
+-- The projection as a finding: the state, the date that ranks it, the words appended to the detail, and
+-- (0.9.0) the time span behind the date. One definition, used for every kind the sampler records, so a
+-- sequence and an xid age are projected and worded by the same rules.
 CREATE FUNCTION public.limit_runway_project(p_kind text, p_object text, p_verb text)
-RETURNS TABLE (state text, until_date timestamptz, suffix text)
+RETURNS TABLE (state text, until_date timestamptz, suffix text, rate_span interval)
 LANGUAGE sql STABLE
--- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
 SET search_path = pg_catalog, pg_temp
 AS $$
   WITH p AS (SELECT * FROM public.limit_runway_projection(p_kind, p_object)),
   f AS (
     SELECT p.*,
-           -- rate.md: two slopes more than a factor of two apart are both given, not one chosen.
-           (p.rate_24h IS NOT NULL AND p.rate_7d > 0
+           -- Too short: the 7-day slope does not span limit_runway.min_span yet, so no date and no
+           -- "not moving" either; the finding goes by the share used until it does.
+           (p.samples >= 2 AND (p.span_7d IS NULL OR p.span_7d < p.min_span)) AS short,
+           -- rate.md: two slopes more than a factor of two apart are both given, not one chosen. Only a
+           -- 24-hour slope that itself spans the minimum can disagree.
+           (p.until_24h IS NOT NULL AND p.rate_7d > 0
             AND (p.rate_24h > 2 * p.rate_7d OR 2 * p.rate_24h < p.rate_7d)) AS disagree,
            rtrim(rtrim(round(p.rate_7d, 2)::text, '0'), '.')  AS r7t,
            rtrim(rtrim(round(p.rate_24h, 2)::text, '0'), '.') AS r24t,
@@ -351,37 +547,57 @@ AS $$
              || CASE WHEN round((extract(epoch FROM p.newest_at - p.segment_start) / 86400)::numeric, 1) = 1
                      THEN ' day' ELSE ' days' END AS span
       FROM p
+  ), g AS (
+    SELECT f.*,
+           CASE WHEN f.samples < 2 OR f.short OR coalesce(f.rate_7d, 0) <= 0 THEN NULL
+                WHEN f.disagree AND f.until_24h < f.until_7d THEN f.until_24h
+                ELSE f.until_7d END AS d,
+           CASE WHEN f.samples < 2 OR f.short OR coalesce(f.rate_7d, 0) <= 0 THEN NULL
+                WHEN f.disagree AND f.until_24h < f.until_7d THEN f.span_24h
+                ELSE f.span_7d END AS d_span
+      FROM f
   )
-  SELECT CASE WHEN f.samples < 2 THEN 'no rate yet'
-              WHEN coalesce(f.rate_7d, 0) <= 0 THEN 'not moving'
+  SELECT CASE WHEN g.samples < 2 OR g.short THEN 'no rate yet'
+              WHEN coalesce(g.rate_7d, 0) <= 0 THEN 'not moving'
               ELSE 'projected' END,
-         CASE WHEN f.samples >= 2 AND f.rate_7d > 0
-              THEN CASE WHEN f.disagree THEN least(f.until_7d, f.until_24h) ELSE f.until_7d END END,
-         CASE WHEN f.samples < 2
+         g.d,
+         CASE WHEN g.samples < 2
               THEN '; one sample so far, and a rate needs two'
-              WHEN coalesce(f.rate_7d, 0) <= 0
-              THEN format('; not moving: %s samples over %s show no change', f.samples, f.span)
+              WHEN g.short
+              THEN format('; %s samples over %s so far, and a date needs samples over at least %s (limit_runway.min_span)',
+                          g.samples, date_trunc('second', g.newest_at - g.segment_start), g.min_span)
+                   || CASE WHEN g.first_date_at IS NOT NULL
+                           THEN format(': the first date from about %s, if sampling goes on',
+                                       to_char(g.first_date_at, 'YYYY-MM-DD HH24:MI'))
+                           ELSE ': that is longer than the 7-day window, so no date is ever given' END
+              WHEN coalesce(g.rate_7d, 0) <= 0
+              THEN format('; not moving: %s samples over %s show no change', g.samples, g.span)
               ELSE format('; at %s per day, from %s samples over %s, it %s about %s',
-                          f.r7t, f.samples, f.span, p_verb, to_char(f.until_7d, 'YYYY-MM-DD HH24:MI'))
-                   || CASE WHEN f.disagree
+                          g.r7t, g.samples, g.span, p_verb, to_char(g.until_7d, 'YYYY-MM-DD HH24:MI'))
+                   || CASE WHEN g.disagree
                            THEN format('; the last 24 hours ran at %s per day, which gives %s',
-                                       f.r24t, to_char(f.until_24h, 'YYYY-MM-DD HH24:MI'))
+                                       g.r24t, to_char(g.until_24h, 'YYYY-MM-DD HH24:MI'))
                            ELSE '' END
          END
-         || CASE WHEN f.epoch > 0
+         || CASE WHEN g.epoch > 0
                  THEN format('; the rate is from samples since %s, when the series restarted',
-                             to_char(f.segment_start, 'YYYY-MM-DD HH24:MI'))
+                             to_char(g.segment_start, 'YYYY-MM-DD HH24:MI'))
                  ELSE '' END
-         || CASE WHEN f.samples > 1 AND now() - f.newest_at > greatest(3 * f.average_gap, interval '1 hour')
-                 THEN format('; the newest sample is %s old', date_trunc('minute', now() - f.newest_at))
+         || CASE WHEN g.samples > 1 AND now() - g.newest_at > greatest(3 * g.average_gap, interval '1 hour')
+                 THEN format('; the newest sample is %s old', date_trunc('minute', now() - g.newest_at))
                  ELSE '' END
-    FROM f
+         || CASE WHEN g.min_span_bad IS NOT NULL
+                 THEN format('; limit_runway.min_span is %L, not an interval of zero or more: the default, 1 day, is used', g.min_span_bad)
+                 ELSE '' END,
+         g.d_span
+    FROM g
 $$;
 
 COMMENT ON FUNCTION public.limit_runway_project(text, text, text) IS
   'One series'' projection as a finding: no rate yet, not moving, or projected with the date that ranks '
-  'it, and the words to append to its detail. Both dates when the 7-day and 24-hour rates disagree by '
-  'more than a factor of two, ranked by the sooner.';
+  'it, the words to append to its detail, and the time span behind that date. Both dates when the 7-day '
+  'and 24-hour rates disagree by more than a factor of two, ranked by the sooner. Since 0.9.0, no date '
+  'and no "not moving" until the samples span limit_runway.min_span.';
 
 
 -- -------------------------------------------------------------------------------------------------
@@ -391,6 +607,9 @@ COMMENT ON FUNCTION public.limit_runway_project(text, text, text) IS
 -- 24-hour slopes, whether they disagree by more than a factor of two, and which one the projection
 -- used. New function rather than columns on findings(), because a function's row type cannot be
 -- extended without dropping and recreating it.
+-- 0.9.0: the row type is unchanged, so a role granted it keeps the grant. A slope whose samples do not
+-- span limit_runway.min_span gives no date: until_7d, until_24h and until_date are NULL for it, and
+-- rate_source is 'too short' when neither slope spans it. rate_7d and rate_24h are still the raw slopes.
 CREATE FUNCTION public.limit_runway_rate(p_kind text, p_object text)
 RETURNS TABLE (
   kind              text,
@@ -411,26 +630,33 @@ RETURNS TABLE (
   average_gap       interval
 )
 LANGUAGE sql STABLE
--- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
 SET search_path = pg_catalog, pg_temp
 AS $$
   WITH p AS (
     SELECT * FROM public.limit_runway_projection(p_kind, p_object)
   ),
-  f AS (
+  c AS (
+    -- The slopes that count: each only once its own samples span the minimum.
     SELECT p.*,
+           CASE WHEN p.span_7d  >= p.min_span THEN p.rate_7d  END AS c7,
+           CASE WHEN p.span_24h >= p.min_span THEN p.rate_24h END AS c24
+      FROM p
+  ),
+  f AS (
+    SELECT c.*,
            -- The same rule limit_runway_project() uses: more than a factor of two apart, and both
            -- slopes positive, means the reader gets both dates rather than one chosen silently.
-           (p.rate_24h IS NOT NULL AND p.rate_7d > 0
-            AND (p.rate_24h > 2 * p.rate_7d OR 2 * p.rate_24h < p.rate_7d)) AS disagree
-      FROM p
+           (c.c24 IS NOT NULL AND c.c7 > 0
+            AND (c.c24 > 2 * c.c7 OR 2 * c.c24 < c.c7)) AS disagree
+      FROM c
   )
   SELECT p_kind, p_object, f.samples, f.epoch, f.segment_start, f.newest_at,
          f.newest_position, f.newest_limit, f.rate_7d, f.rate_24h,
          CASE WHEN f.samples < 2 OR (f.rate_7d IS NULL AND f.rate_24h IS NULL) THEN 'none'
-              WHEN f.rate_7d IS NULL THEN '24-hour'
-              WHEN f.rate_24h IS NULL THEN '7-day'
-              WHEN f.rate_7d <= 0 AND f.rate_24h <= 0 THEN 'flat'
+              WHEN f.c7 IS NULL AND f.c24 IS NULL THEN 'too short'
+              WHEN f.c7 IS NULL THEN '24-hour'
+              WHEN f.c24 IS NULL THEN '7-day'
+              WHEN f.c7 <= 0 AND f.c24 <= 0 THEN 'flat'
               WHEN f.disagree THEN 'disagree'
               ELSE 'both' END,
          f.disagree,
@@ -443,9 +669,10 @@ $$;
 
 COMMENT ON FUNCTION public.limit_runway_rate(text, text) IS
   'One series'' projection with both slopes: samples, epoch, segment start, newest observation, the '
-  '7-day and 24-hour rates, rate_source (none, 7-day, 24-hour, both, disagree or flat), a disagree '
-  'flag using the factor-of-two rule, both projected dates and the date the finding would use. No row '
-  'when the series has never been sampled. Read-only.';
+  '7-day and 24-hour rates, rate_source (none, too short, 7-day, 24-hour, both, disagree or flat), a '
+  'disagree flag using the factor-of-two rule, both projected dates and the date the finding would use. '
+  'Since 0.9.0 a slope gives no date until its samples span limit_runway.min_span (default 1 day). No '
+  'row when the series has never been sampled. Read-only.';
 
 REVOKE EXECUTE ON FUNCTION public.limit_runway_rate(text, text) FROM PUBLIC;
 
@@ -471,7 +698,15 @@ RETURNS TABLE (
   -- (that partition's upper bound) so the width, and the CREATE TABLE ... PARTITION OF that needs it,
   -- are exact. NULL for every other kind, and appended rather than inserted so every column that
   -- existed through 0.3.0 keeps its position. docs/act.md settled why it is carried here.
-  from_date      timestamptz
+  from_date      timestamptz,
+  -- 0.9.0, appended after from_date for the same reason. rate_span is the time the samples behind a
+  -- projected date cover (NULL for a fixed date, or no date). observed_at is when current_value was
+  -- read: now for a live read, the sample's time for a peak. read_via names how a value that needs a
+  -- table read was read: 'index <name>' for a key without a sequence, 'file size' for a relation's size,
+  -- and 'not read' where it could not be; NULL where the value comes from the catalogs or a view.
+  rate_span      interval,
+  observed_at    timestamptz,
+  read_via       text
 )
 LANGUAGE plpgsql STABLE
 -- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
@@ -519,6 +754,14 @@ DECLARE
   pk_obj     text;
   peak_win   interval := interval '7 days';
   peak_bad   text;
+  -- 0.9.0: the three appended columns, set through these and cleared at every RETURN NEXT, so a value
+  -- never carries from one row to the next.
+  rspan      interval;
+  obs        timestamptz;
+  via        text;
+  kr         record;
+  bs         numeric := current_setting('block_size')::numeric;
+  relmax     numeric;
 BEGIN
   -- limit_runway.peak_window is read once. A value that is not a positive interval does not fail the
   -- whole call: the default is used and every connection row says so (audit LR-4).
@@ -614,7 +857,7 @@ BEGIN
                        CASE WHEN r.seqcycle
                             THEN 'No setval fixes a cycling sequence: it would wrap back into the same keys. Free the old keys, or widen its range'
                             ELSE format('Fix, to run by hand: SELECT setval(%L, %s)', format('%I.%I', r.seq_schema, r.seq_name), data_at) END);
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     ELSIF nleft = 0 AND NOT wraps THEN
       -- No call left: the next nextval() fails, or hands out a value the column cannot hold (s1).
       rank_class := 1; used_fraction := NULL; state := 'exhausted';
@@ -637,7 +880,7 @@ BEGIN
                          -- have a next value, and it is the column that will reject it.
                          ELSE format(', and the next value %s is past what %s can hold', nv, coalesce(r.coltype, 'the column'))
                        END);
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     ELSIF frac >= min_used
           OR (can_hist AND frac >= sample_thr
               AND EXISTS (SELECT 1 FROM public.limit_runway_project('sequence', object,
@@ -656,21 +899,21 @@ BEGIN
         SELECT * INTO pj FROM public.limit_runway_project('sequence', object,
                                 CASE WHEN wraps THEN 'wraps' ELSE 'runs out' END);
         IF FOUND THEN
-          state := pj.state; until_date := pj.until_date; detail := detail || pj.suffix;
+          state := pj.state; until_date := pj.until_date; rspan := pj.rate_span; detail := detail || pj.suffix;
           IF pj.until_date IS NOT NULL THEN
             rank_class := 2;
             "then" := "then" || 'the rate counts calls of nextval(), failed inserts included, so the real date can come sooner: an error band this tool cannot narrow'::text;
           END IF;
         END IF;
       END IF;
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     ELSIF r.attname IS NOT NULL AND NOT has_table_privilege(r.tbl_oid, 'SELECT') THEN
       NULL;   -- counted in unread, reported once below
     ELSIF cardinality(un) > 0 THEN
       -- Far from its limit, but whether it is behind its data could not be read: a gap, listed.
       rank_class := 5; used_fraction := NULL; state := 'not established';
       detail := un[1]; unknowns := un;
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     END IF;
   END LOOP;
   -- One row for all the sequences, and one for all the columns, the role cannot read, rather than one
@@ -682,7 +925,7 @@ BEGIN
     detail := format('how close they are to their limits is not established: %s%s',
                      array_to_string(noseq[1:5], ', '), CASE WHEN cardinality(noseq) > 5 THEN ', ...' ELSE '' END);
     unknowns := ARRAY[detail];
-    rank_label := lbl[rank_class]; RETURN NEXT;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
   END IF;
   IF cardinality(unread) > 0 THEN
     kind := 'sequence'; object := format('%s column(s) this role cannot read', cardinality(unread));
@@ -691,7 +934,7 @@ BEGIN
     detail := format('whether their sequences are behind the data is not established: %s%s',
                      array_to_string(unread[1:5], ', '), CASE WHEN cardinality(unread) > 5 THEN ', ...' ELSE '' END);
     unknowns := ARRAY[detail];
-    rank_label := lbl[rank_class]; RETURN NEXT;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
   END IF;
 
   -- ---------------------------------------------------------------- foreign keys narrower than the parent
@@ -735,18 +978,66 @@ BEGIN
       rank_class := 1; used_fraction := NULL; state := 'exhausted';
       detail := format('%s (%s) can no longer reference new rows of %I.%I: the parent key is at %s, past %s',
                        object, r.child_coltype, r.par_schema, r.par_tbl, r.last_value, colmax);
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     ELSIF coalesce(r.last_value, 0) / colmax >= min_used THEN
       rank_class := 3; used_fraction := round(coalesce(r.last_value, 0) / colmax, 4); state := 'no rate yet';
       detail := format('%s of %s values left before %s (%s) cannot reference the parent', colmax - r.last_value, colmax, object, r.child_coltype);
       IF can_hist THEN
         SELECT * INTO pj FROM public.limit_runway_project('foreign key', object, 'runs out');
         IF FOUND THEN
-          state := pj.state; until_date := pj.until_date; detail := detail || pj.suffix;
+          state := pj.state; until_date := pj.until_date; rspan := pj.rate_span; detail := detail || pj.suffix;
           IF pj.until_date IS NOT NULL THEN rank_class := 2; END IF;
         END IF;
       END IF;
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+    END IF;
+  END LOOP;
+
+  -- ---------------------------------------------------------------- keys without a sequence (0.9.0)
+  -- The highest value of a key the application numbers, read through the end of the btree index that
+  -- leads with it (limit_runway_keys()), against its type's maximum. Reported by the sequence rule:
+  -- from min_used, or from the sampling threshold when a date falls inside the window. A key that could
+  -- not be read is never skipped: it gets its own not-established row naming why, one per key, so a
+  -- reader can tell "not checked" from "fine".
+  FOR kr IN SELECT * FROM public.limit_runway_keys(true)
+  LOOP
+    kind := 'key'; object := kr.object; from_date := NULL; until_date := NULL; unknowns := '{}';
+    IF kr.reason IS NOT NULL THEN
+      rank_class := 5; state := 'not established';
+      current_value := NULL; limit_value := kr.typmax; used_fraction := NULL; "then" := '{}';
+      detail := format('not checked: %s (%s %s, numbered by the application)', kr.reason, kr.coltype, kr.key_kind);
+      unknowns := ARRAY[detail];
+      via := 'not read';
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+      CONTINUE;
+    END IF;
+    cur := coalesce(kr.max_value, 0);
+    frac := greatest(cur, 0) / kr.typmax;
+    current_value := cur; limit_value := kr.typmax;
+    "then" := ARRAY['the application numbers this key, so its own scheme decides the next value: the count assumes keys keep rising from the highest one'];
+    obs := kr.read_at; via := format('index %s', kr.index_name);
+    IF cur >= kr.typmax THEN
+      rank_class := 1; used_fraction := NULL; state := 'exhausted';
+      detail := format('%s (%s %s, numbered by the application) is at its type''s maximum %s: the next higher key cannot be stored',
+                       object, kr.coltype, kr.key_kind, kr.typmax);
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+    ELSIF frac >= min_used
+          OR (can_hist AND frac >= sample_thr
+              AND EXISTS (SELECT 1 FROM public.limit_runway_project('key', object, 'runs out') p
+                           WHERE p.until_date <= now() + date_window)) THEN
+      rank_class := 3; used_fraction := round(frac, 4); state := 'no rate yet';
+      detail := format('%s of %s values left above the highest key, %s (%s %s, numbered by the application)',
+                       kr.typmax - cur, kr.typmax, cur, kr.coltype, kr.key_kind);
+      IF can_hist THEN
+        SELECT * INTO pj FROM public.limit_runway_project('key', object, 'runs out');
+        IF FOUND THEN
+          state := pj.state; until_date := pj.until_date; rspan := pj.rate_span; detail := detail || pj.suffix;
+          IF pj.until_date IS NOT NULL THEN rank_class := 2; END IF;
+        END IF;
+      END IF;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+    ELSE
+      obs := NULL; via := NULL;
     END IF;
   END LOOP;
 
@@ -767,11 +1058,11 @@ BEGIN
       IF can_hist THEN
         SELECT * INTO pj FROM public.limit_runway_project('xid', object, 'reaches wraparound');
         IF FOUND THEN
-          state := pj.state; until_date := pj.until_date; detail := detail || pj.suffix;
+          state := pj.state; until_date := pj.until_date; rspan := pj.rate_span; detail := detail || pj.suffix;
           IF pj.until_date IS NOT NULL THEN rank_class := 2; END IF;
         END IF;
       END IF;
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     END IF;
     IF r.ma >= current_setting('autovacuum_multixact_freeze_max_age')::numeric THEN
       kind := 'multixact'; object := format('database %I', r.datname); rank_class := 3;
@@ -781,11 +1072,11 @@ BEGIN
       IF can_hist THEN
         SELECT * INTO pj FROM public.limit_runway_project('multixact', object, 'reaches wraparound');
         IF FOUND THEN
-          state := pj.state; until_date := pj.until_date; detail := detail || pj.suffix;
+          state := pj.state; until_date := pj.until_date; rspan := pj.rate_span; detail := detail || pj.suffix;
           IF pj.until_date IS NOT NULL THEN rank_class := 2; END IF;
         END IF;
       END IF;
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     END IF;
   END LOOP;
   FOR r IN
@@ -802,7 +1093,7 @@ BEGIN
       state := 'no rate yet'; unknowns := '{}';
       detail := format('xid age %s, past this table''s autovacuum_freeze_max_age %s: an anti-wraparound vacuum is due, whatever autovacuum_enabled says', r.xa, r.fmax);
       "then" := ARRAY['a forced vacuum need not lower the age: it freezes only rows older than vacuum_freeze_min_age'];
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     END IF;
   END LOOP;
 
@@ -813,7 +1104,7 @@ BEGIN
     state := 'not established'; "then" := '{}';
     detail := 'rates and projected dates are not established: this role cannot read limit_runway_history';
     unknowns := ARRAY[detail];
-    rank_label := lbl[rank_class]; RETURN NEXT;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
   END IF;
 
   -- s6: member space is not readable without superuser, and 0.1 does not compute its limit even with it.
@@ -826,7 +1117,7 @@ BEGIN
   ELSE
     detail := 'member space cannot be read by this role: listing pg_multixact/members needs superuser, or EXECUTE on pg_ls_dir(text)';
   END IF;
-  unknowns := ARRAY[detail]; rank_label := lbl[rank_class]; RETURN NEXT;
+  unknowns := ARRAY[detail]; rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
 
   -- ---------------------------------------------------------------- time-range partitions
   -- s7, s11. A fixed boundary, no rate. Non-time keys are skipped. A DEFAULT partition is not a safety
@@ -890,7 +1181,67 @@ BEGIN
         unknowns := ARRAY[format('whether the DEFAULT %s holds rows is not established: this role cannot read it', r.default_oid::regclass)];
       END IF;
     END IF;
-    rank_label := lbl[rank_class]; RETURN NEXT;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END LOOP;
+
+  -- ---------------------------------------------------------------- relation size (0.9.0)
+  -- A table, index, materialized view or TOAST table cannot grow past 2^32 - 1 blocks: 32 TB at the
+  -- default 8 kB block size. Each partition is a relation of its own and is checked on its own; a
+  -- partitioned parent has no storage. The size is the main fork's file size from pg_relation_size(),
+  -- which reads no table data and needs no grant on it. It is called only where pg_class.relpages
+  -- already says at least 1% of the limit, or the relation has never been vacuumed or analyzed
+  -- (reltuples < 0), so a database of many small tables costs no file system calls for them.
+  relmax := (4294967295::numeric) * bs;
+  FOR r IN
+    SELECT c.oid, n.nspname, c.relname, c.relkind,
+           (SELECT format('%I.%I', tn.nspname, t.relname) FROM pg_class t JOIN pg_namespace tn ON tn.oid = t.relnamespace
+             WHERE t.reltoastrelid = c.oid) AS toast_of,
+           (SELECT format('%I.%I', inn.nspname, it.relname) FROM pg_index i JOIN pg_class it ON it.oid = i.indrelid
+              JOIN pg_namespace inn ON inn.oid = it.relnamespace WHERE i.indexrelid = c.oid) AS index_of
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relkind IN ('r', 'm', 't', 'i')
+       AND c.relpersistence <> 't'
+       AND (c.relpages::numeric * bs >= relmax / 100 OR c.reltuples < 0)
+  LOOP
+    BEGIN
+      cur := pg_relation_size(r.oid, 'main');
+    EXCEPTION WHEN undefined_table OR insufficient_privilege THEN
+      CONTINUE;   -- dropped since the catalog read, or a server that restricts the call
+    END;
+    CONTINUE WHEN cur IS NULL;
+    frac := cur / relmax;
+    kind := 'relation size'; object := format('%I.%I', r.nspname, r.relname);
+    current_value := cur; limit_value := relmax; from_date := NULL; until_date := NULL; unknowns := '{}';
+    "then" := ARRAY[format('a relation cannot pass 4294967295 blocks of %s bytes; %s', bs,
+                           CASE r.relkind WHEN 'i' THEN 'a full index refuses inserts into its table'
+                                          WHEN 't' THEN 'a full TOAST table refuses new out-of-line values in its table'
+                                          ELSE 'a full table refuses inserts and updates that need a new block' END)];
+    via := 'file size';
+    IF cur >= relmax THEN
+      rank_class := 1; used_fraction := NULL; state := 'full';
+    ELSIF frac >= min_used
+          OR (can_hist AND frac >= sample_thr
+              AND EXISTS (SELECT 1 FROM public.limit_runway_project('relation size', object, 'is full') p
+                           WHERE p.until_date <= now() + date_window)) THEN
+      rank_class := 3; used_fraction := round(frac, 4); state := 'no rate yet';
+    ELSE
+      via := NULL;
+      CONTINUE;
+    END IF;
+    detail := format('%s %s is %s of %s bytes (%s)',
+                     CASE r.relkind WHEN 'i' THEN 'index' WHEN 'm' THEN 'materialized view'
+                                    WHEN 't' THEN 'TOAST table' ELSE 'table' END,
+                     object, cur, relmax, pg_size_pretty(cur))
+              || CASE WHEN r.toast_of IS NOT NULL THEN format(', the TOAST table of %s', r.toast_of)
+                      WHEN r.index_of IS NOT NULL THEN format(', on %s', r.index_of) ELSE '' END;
+    IF rank_class = 3 AND can_hist THEN
+      SELECT * INTO pj FROM public.limit_runway_project('relation size', object, 'is full');
+      IF FOUND THEN
+        state := pj.state; until_date := pj.until_date; rspan := pj.rate_span; detail := detail || pj.suffix;
+        IF pj.until_date IS NOT NULL THEN rank_class := 2; END IF;
+      END IF;
+    END IF;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
   END LOOP;
 
   -- ---------------------------------------------------------------- replication slots
@@ -943,13 +1294,13 @@ BEGIN
       IF can_hist THEN
         SELECT * INTO pj FROM public.limit_runway_project('replication slot', object, 'is invalidated');
         IF FOUND THEN
-          state := pj.state; until_date := pj.until_date; detail := detail || pj.suffix;
+          state := pj.state; until_date := pj.until_date; rspan := pj.rate_span; detail := detail || pj.suffix;
           IF pj.until_date IS NOT NULL THEN rank_class := 2; END IF;
         END IF;
       END IF;
       -- The idle timeout is the date when it comes first, or when the WAL has no date at all.
       IF idle_at IS NOT NULL AND idle_at <= now() + date_window AND (until_date IS NULL OR idle_at < until_date) THEN
-        rank_class := 2; state := 'date'; until_date := idle_at;
+        rank_class := 2; state := 'date'; until_date := idle_at; rspan := NULL;   -- a fixed date, no rate behind it
         detail := detail || format('; idle_replication_slot_timeout (%s) invalidates it at the first checkpoint after %s, sooner than the WAL runs out',
                                    idle_txt, to_char(idle_at, 'YYYY-MM-DD HH24:MI'));
       ELSIF idle_at IS NOT NULL THEN
@@ -974,7 +1325,7 @@ BEGIN
     ELSE
       CONTINUE;
     END IF;
-    rank_label := lbl[rank_class]; RETURN NEXT;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
   END LOOP;
 
   -- ---------------------------------------------------------------- connections
@@ -994,7 +1345,7 @@ BEGIN
     current_value := NULL; limit_value := NULL; used_fraction := NULL; until_date := NULL; from_date := NULL; "then" := '{}';
     detail := 'connection counts are not established: without pg_read_all_stats this role cannot see which sessions are client connections, or whose';
     unknowns := ARRAY[detail];
-    rank_label := lbl[rank_class]; RETURN NEXT;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
   ELSE
     reserved := nullif(current_setting('reserved_connections', true), '')::int;
     FOR r IN
@@ -1041,6 +1392,8 @@ BEGIN
         th := th || 'no connection samples in the peak window: schedule limit_runway_sample_connections() every minute to report the peak rather than the count now'::text;
       ELSE
         state := 'peak';
+        -- 0.9.0: observed_at is when the peak was sampled, since current_value is that sample.
+        obs := CASE WHEN pk_now THEN now() ELSE pk_at END;
         detail := format('%s of %s connections%s at the peak over the last %s (%s), %s in use now',
                          current_value, r.lim, CASE WHEN r.k = 'server' THEN ' for ordinary roles' ELSE '' END,
                          peak_win, CASE WHEN pk_now THEN 'now' ELSE to_char(pk_at, 'YYYY-MM-DD HH24:MI') END, r.used);
@@ -1055,9 +1408,53 @@ BEGIN
         th := th || format('limit_runway.peak_window is %L, not a positive interval: the default, 7 days, is used', peak_bad);
       END IF;
       "then" := th;
-      rank_label := lbl[rank_class]; RETURN NEXT;
+      rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     END LOOP;
   END IF;
+
+  -- ---------------------------------------------------------------- slots, WAL senders, prepared transactions (0.9.0)
+  -- Three server-wide counts against their settings. Full, a new standby or logical subscriber cannot
+  -- get a slot, a new standby or base backup cannot get a WAL sender, and PREPARE TRANSACTION is
+  -- refused. Each is the count now; nothing samples them, so they rank by the share used, after any
+  -- date. The kinds are new and plural ('replication slots', 'wal senders', 'prepared transactions')
+  -- with object 'server', so they never meet the per-slot 'replication slot' rows. A setting of 0 turns
+  -- the feature off and gives no row.
+  FOR r IN
+    SELECT 'replication slots' AS k, current_setting('max_replication_slots')::numeric AS l,
+           (SELECT count(*) FROM pg_replication_slots)::numeric AS u, NULL::timestamptz AS o,
+           'max_replication_slots' AS g
+    UNION ALL
+    SELECT 'wal senders', current_setting('max_wal_senders')::numeric,
+           (SELECT count(*) FROM pg_stat_get_wal_senders())::numeric, NULL, 'max_wal_senders'
+    UNION ALL
+    SELECT 'prepared transactions', current_setting('max_prepared_transactions')::numeric,
+           (SELECT count(*) FROM pg_prepared_xacts)::numeric, (SELECT min(prepared) FROM pg_prepared_xacts),
+           'max_prepared_transactions'
+  LOOP
+    CONTINUE WHEN r.l <= 0;
+    frac := least(r.u, r.l) / r.l;
+    CONTINUE WHEN frac < min_used;
+    kind := r.k; object := 'server'; current_value := r.u; limit_value := r.l;
+    used_fraction := round(frac, 4); until_date := NULL; from_date := NULL; unknowns := '{}'; "then" := '{}';
+    IF r.u >= r.l THEN
+      rank_class := 1; state := 'full';
+    ELSE
+      rank_class := 4; state := 'in use';
+    END IF;
+    detail := format('%s of %s %s in use (%s)', r.u, r.l, r.k, r.g)
+              || CASE WHEN r.u >= r.l THEN
+                   CASE r.k WHEN 'replication slots' THEN ': a new slot is refused'
+                            WHEN 'wal senders' THEN ': a new standby, subscriber or base backup is refused'
+                            ELSE ': PREPARE TRANSACTION is refused' END
+                 ELSE '' END;
+    IF r.k = 'prepared transactions' AND r.o IS NOT NULL THEN
+      "then" := ARRAY[format('the oldest was prepared at %s; until it is committed or rolled back it keeps its locks and holds back vacuum',
+                             to_char(r.o, 'YYYY-MM-DD HH24:MI'))];
+    ELSIF r.k = 'replication slots' THEN
+      "then" := ARRAY['the replication slot rows show which slots are inactive and could be dropped'];
+    END IF;
+    rank_label := CASE WHEN rank_class = 1 THEN lbl[1] ELSE 'in use' END; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
+  END LOOP;
 
   -- ---------------------------------------------------------------- lock fast-path overflow (PostgreSQL 19+)
   -- PostgreSQL 19 keeps cluster-wide cumulative lock counters in pg_stat_lock. Read them only when
@@ -1083,7 +1480,7 @@ BEGIN
                          round(lock_wait_ms::numeric, 1), current_setting('max_locks_per_transaction'));
         "then" := ARRAY['fast-path slots are per backend; max_locks_per_transaction sizes them and the shared lock table, and changing it needs a restart'];
         unknowns := '{}';
-        RETURN NEXT;
+        rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
       END IF;
     EXCEPTION WHEN insufficient_privilege THEN
       kind := 'locks'; object := 'server'; rank_class := 5; rank_label := lbl[rank_class];
@@ -1091,7 +1488,7 @@ BEGIN
       until_date := NULL; from_date := NULL; state := 'not established';
       detail := 'lock statistics are not established: this role cannot read pg_stat_lock';
       "then" := '{}'; unknowns := ARRAY[detail];
-      RETURN NEXT;
+      rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
     END;
   END IF;
 
@@ -1110,19 +1507,21 @@ BEGIN
     ELSE
       rank_class := 2; state := 'date'; detail := format('the password of %I expires at %s', r.rolname, r.rolvaliduntil);
     END IF;
-    rank_label := lbl[rank_class]; RETURN NEXT;
+    rank_label := lbl[rank_class]; rate_span := rspan; observed_at := coalesce(obs, now()); read_via := via; rspan := NULL; obs := NULL; via := NULL; RETURN NEXT;
   END LOOP;
 END
 $fn$;
 
 COMMENT ON FUNCTION public.limit_runway_findings(numeric, interval) IS
-  'Every limit worth reporting, with its finding state (failing now, a date, no rate yet or not moving, a peak, not established), current value, limit, share used where meaningful, secondary facts in "then" and gaps in "unknowns". Never a negative count and never more than 100% used. Since 0.2, a projected date where limit_runway_history holds two samples in one unbroken series that moved. Since 0.4, a partition finding also carries from_date, the last partition''s lower bound, so the width is exact for limit_runway_command(). Since 0.8.0, connection rows are the peak over limit_runway.peak_window (default 7 days) where limit_runway_sample_connections() has recorded samples, and on PostgreSQL 18 and later an inactive slot carries the date idle_replication_slot_timeout invalidates it. Read-only.';
+  'Every limit worth reporting, with its finding state (failing now, a date, no rate yet or not moving, a peak, not established), current value, limit, share used where meaningful, secondary facts in "then" and gaps in "unknowns". Never a negative count and never more than 100% used. Since 0.2, a projected date where limit_runway_history holds two samples in one unbroken series that moved. Since 0.4, a partition finding also carries from_date, the last partition''s lower bound, so the width is exact for limit_runway_command(). Since 0.8.0, connection rows are the peak over limit_runway.peak_window (default 7 days) where limit_runway_sample_connections() has recorded samples, and on PostgreSQL 18 and later an inactive slot carries the date idle_replication_slot_timeout invalidates it. Since 0.9.0, no projected date until the samples behind it span limit_runway.min_span (default 1 day), and rate_span gives that span; observed_at says when current_value was read and read_via how; and four kinds are new: key (an integer key with no sequence, read through its index), relation size (2^32 - 1 blocks), and the server-wide counts replication slots, wal senders and prepared transactions. Read-only.';
 
 
 -- ---------------------------------------------------------------- keys with nothing to watch
--- A primary-key or unique-index integer column with no sequence is not sampled: there is no cheap
--- position, and max(id) without a leading index is a table scan. 0.5.2 skipped these silently, so a
--- reader could believe the key was covered. This names them. Catalog only; no table is read.
+-- 0.6.0 named every integer key with no sequence here, because none was read. Since 0.9.0
+-- limit_runway_findings() reads such a key through the btree index that leads with it, so this lists only
+-- the keys that still cannot be watched, and why: no such index (the table is never scanned), or no
+-- grant for this role. Partitions are covered by their parent and are no longer listed on their own.
+-- Same row type as 0.6.0, so a role granted it keeps the grant. Catalog only; no table is read.
 CREATE FUNCTION public.limit_runway_unwatched()
 RETURNS TABLE (
   object   text,
@@ -1131,63 +1530,21 @@ RETURNS TABLE (
   reason   text
 )
 LANGUAGE sql STABLE
--- 0.8.0: a pinned search_path, so no caller's schema can shadow an operator or function here.
 SET search_path = pg_catalog, pg_temp
 SET lock_timeout = '1s'
 AS $$
-  -- One row per integer column in a primary key or unique index. Included columns of a covering
-  -- unique index are not key columns, hence the indnkeyatts bound; expression indexes are skipped
-  -- because their key is not a column.
-  WITH key_cols AS (
-    SELECT con.conrelid, u.attnum,
-           CASE con.contype WHEN 'p' THEN 'primary key' ELSE 'unique constraint' END AS key_kind
-      FROM pg_constraint con, unnest(con.conkey) AS u(attnum)
-     WHERE con.contype IN ('p', 'u')
-    UNION ALL
-    SELECT i.indrelid, k.attnum, 'unique index'
-      FROM pg_index i
-      CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
-     WHERE i.indisunique AND i.indpred IS NULL AND i.indexprs IS NULL
-       AND k.ord <= i.indnkeyatts
-  ),
-  -- One row per column even when it is both a primary key and a separate unique index.
-  cols AS (
-    SELECT DISTINCT ON (conrelid, attnum) conrelid, attnum, key_kind
-      FROM key_cols
-     ORDER BY conrelid, attnum, (key_kind = 'primary key') DESC, key_kind
-  )
-  SELECT format('%I.%I.%I', n.nspname, c.relname, a.attname),
-         k.key_kind,
-         format_type(a.atttypid, NULL),
-         'no sequence; application-generated key, so there is no cheap position to sample'
-    FROM cols k
-    JOIN pg_class c     ON c.oid = k.conrelid
-    JOIN pg_namespace n ON n.oid = c.relnamespace
-    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
-   WHERE c.relkind IN ('r', 'p')
-     AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
-     AND a.atttypid IN ('int2'::regtype, 'int4'::regtype, 'int8'::regtype)
-     AND a.attnum > 0 AND NOT a.attisdropped
-     -- An owned sequence, including an identity column, is watched by limit_runway_sequences().
-     AND NOT EXISTS (
-       SELECT 1
-         FROM pg_depend d
-         JOIN pg_class sq ON sq.oid = d.objid AND sq.relkind = 'S'
-        WHERE d.classid = 'pg_class'::regclass
-          AND d.refclassid = 'pg_class'::regclass
-          AND d.refobjid = c.oid AND d.refobjsubid = a.attnum
-          AND d.deptype IN ('a', 'i'))
-     -- A nextval() default has no dependency, but the sequence path already watches it.
-     AND NOT EXISTS (
-       SELECT 1 FROM pg_attrdef ad
-        WHERE ad.adrelid = c.oid AND ad.adnum = a.attnum
-          AND pg_get_expr(ad.adbin, ad.adrelid) ILIKE 'nextval(%')
+  SELECT k.object, k.key_kind, k.coltype,
+         'no sequence, and not watched: ' || k.reason
+    FROM public.limit_runway_keys(false) k
+   WHERE k.reason IS NOT NULL
    ORDER BY 1, 2
 $$;
 
 COMMENT ON FUNCTION public.limit_runway_unwatched() IS
-  'Integer columns in a primary key or unique index that have no sequence and no nextval() default: '
-  'the keys limit_runway does not watch, with the key kind and why. Catalog only; no table is read.';
+  'Integer columns in a primary key or unique index that have no sequence and that '
+  'limit_runway_findings() cannot read either: no valid btree index leads with the column, or this role '
+  'has no grant on it. Since 0.9.0 the other keys without a sequence are read through their index and '
+  'reported as kind ''key''. Catalog only; no table is read.';
 
 CREATE VIEW public.limit_runway AS
   SELECT * FROM public.limit_runway_findings()
@@ -1243,6 +1600,9 @@ DECLARE
   n_fk    bigint := 0; b_fk  bigint := 0; x_fk  bigint := 0;
   n_db    bigint := 0;
   n_slot  bigint := 0;
+  n_key   bigint := 0; b_key bigint := 0; x_key bigint := 0;
+  n_rel   bigint := 0; b_rel bigint := 0;
+  bs      numeric := current_setting('block_size')::numeric;
   pos     numeric;
   lim     numeric;
 BEGIN
@@ -1325,6 +1685,50 @@ BEGIN
     n_slot := n_slot + 1;
   END LOOP;
 
+  -- 0.9.0: keys without a sequence, read through the end of the index that leads with them, from the
+  -- threshold or once already sampled, as sequences are. A key that cannot be read is counted as not
+  -- established and never recorded as a position.
+  FOR r IN SELECT * FROM public.limit_runway_keys(true) LOOP
+    IF r.reason IS NOT NULL THEN x_key := x_key + 1; CONTINUE; END IF;
+    pos := greatest(coalesce(r.max_value, 0), 0); lim := r.typmax;
+    IF pos / lim >= thr
+       OR EXISTS (SELECT 1 FROM public.limit_runway_history h
+                   WHERE h.kind = 'key' AND h.object = r.object) THEN
+      ks := ks || 'key'::text; os := os || r.object; ps := ps || pos; ls := ls || lim;
+      n_key := n_key + 1;
+    ELSE
+      b_key := b_key + 1;
+    END IF;
+  END LOOP;
+
+  -- 0.9.0: relation sizes in bytes against 2^32 - 1 blocks, from the threshold or once already sampled.
+  -- pg_relation_size() is called only where relpages already reaches the threshold, or the relation was
+  -- sampled before, or has never been vacuumed or analyzed.
+  FOR r IN
+    SELECT format('%I.%I', n.nspname, c.relname) AS obj, c.oid
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE c.relkind IN ('r', 'm', 't', 'i') AND c.relpersistence <> 't'
+       AND (c.relpages::numeric * bs >= thr * 4294967295::numeric * bs OR c.reltuples < 0
+            OR EXISTS (SELECT 1 FROM public.limit_runway_history h
+                        WHERE h.kind = 'relation size' AND h.object = format('%I.%I', n.nspname, c.relname)))
+  LOOP
+    BEGIN
+      pos := pg_relation_size(r.oid, 'main');
+    EXCEPTION WHEN undefined_table OR insufficient_privilege THEN
+      CONTINUE;
+    END;
+    CONTINUE WHEN pos IS NULL;
+    lim := 4294967295::numeric * bs;
+    IF pos / lim >= thr
+       OR EXISTS (SELECT 1 FROM public.limit_runway_history h
+                   WHERE h.kind = 'relation size' AND h.object = r.obj) THEN
+      ks := ks || 'relation size'::text; os := os || r.obj; ps := ps || pos; ls := ls || lim;
+      n_rel := n_rel + 1;
+    ELSE
+      b_rel := b_rel + 1;
+    END IF;
+  END LOOP;
+
   -- One INSERT for the whole sample. A new epoch whenever the position fell or the limit changed since
   -- the previous sample of the same key: a setval or restore, a cycling sequence's wrap, a column
   -- widened, an age that fell after a freeze. A rate is never fitted across one.
@@ -1345,14 +1749,17 @@ BEGIN
                       ('foreign key', n_fk, b_fk, x_fk),
                       ('xid', n_db, 0::bigint, 0::bigint),
                       ('multixact', n_db, 0::bigint, 0::bigint),
-                      ('replication slot', n_slot, 0::bigint, 0::bigint);
+                      ('replication slot', n_slot, 0::bigint, 0::bigint),
+                      ('key', n_key, b_key, x_key),
+                      ('relation size', n_rel, b_rel, 0::bigint);
 END
 $fn$;
 
 COMMENT ON FUNCTION public.limit_runway_sample(timestamptz) IS
   'Append one sample of every limit with a rate to limit_runway_history: sequences and narrow foreign '
   'keys from limit_runway.sample_min_used (default 10%) used or once already sampled, xid and multixact '
-  'age per database, and slots with max_slot_wal_keep_size set. Runs with the caller''s rights and '
+  'age per database, slots with max_slot_wal_keep_size set, and since 0.9.0 keys without a sequence '
+  '(through their index) and relation sizes, both from the same threshold. Runs with the caller''s rights and '
   'returns, per kind, what it sampled, what was below the threshold, and what it could not read. '
   'Schedule hourly; sampled_at is for fixtures.';
 
@@ -1701,7 +2108,10 @@ CREATE FUNCTION public.limit_runway_command_row(
   p_object        text,
   p_until_date    timestamptz,
   p_from_date     timestamptz,
-  p_used_fraction numeric)
+  p_used_fraction numeric,
+  -- 0.9.0: the finding's limit, for the kinds whose statement depends on it (a key's type, a setting's
+  -- new value). Appended with a default, so a six-argument call still reads the same.
+  p_limit_value   numeric DEFAULT NULL)
 RETURNS TABLE (
   tier    text,
   command text,
@@ -1725,6 +2135,12 @@ AS $$
            WHEN 'foreign key' THEN
              format('ALTER TABLE %I.%I ALTER COLUMN %I TYPE bigint;',
                     pi.parts[1], pi.parts[2], pi.parts[3])
+           WHEN 'key' THEN
+             format('ALTER TABLE %I.%I ALTER COLUMN %I TYPE bigint;',
+                    pi.parts[1], pi.parts[2], pi.parts[3])
+           WHEN 'replication slots' THEN format('ALTER SYSTEM SET max_replication_slots = %s;', p_limit_value * 2)
+           WHEN 'wal senders' THEN format('ALTER SYSTEM SET max_wal_senders = %s;', p_limit_value * 2)
+           WHEN 'prepared transactions' THEN format('ALTER SYSTEM SET max_prepared_transactions = %s;', p_limit_value * 2)
            WHEN 'xid' THEN
              CASE WHEN p_object LIKE 'database %' THEN 'VACUUM (FREEZE);'
                   ELSE format('VACUUM (FREEZE) %s;', p_object) END
@@ -1750,6 +2166,10 @@ AS $$
                   THEN 'rewrites the whole table under ACCESS EXCLUSIVE; the only step that raises the column''s limit'
                   ELSE 'raises the sequence''s own ceiling; if a column fills it, that column is the real limit and must widen too' END
            WHEN 'foreign key' THEN 'rewrites the child table under ACCESS EXCLUSIVE; the parent key is already wide'
+           WHEN 'key' THEN 'rewrites the whole table under ACCESS EXCLUSIVE, and the application that numbers the key must accept bigint values; foreign keys that reference it must widen too'
+           WHEN 'replication slots' THEN 'takes effect only after a restart; dropping a slot nobody uses frees one at once and is the cheaper step when one is inactive'
+           WHEN 'wal senders' THEN 'takes effect only after a restart, and every standby of this server must then be set at least as high before it restarts'
+           WHEN 'prepared transactions' THEN 'takes effect only after a restart, and every standby must be set at least as high; it does not end the transactions already prepared, which COMMIT PREPARED or ROLLBACK PREPARED does'
            WHEN 'xid' THEN
              CASE WHEN p_object LIKE 'database %'
                   THEN 'every table in the database; the least destructive step that lowers the age, and it is not cheap. Run it outside a transaction block'
@@ -1765,7 +2185,7 @@ AS $$
     -- quoted once more below. CASE keeps parse_ident() lazy: it runs only for the kinds that split the
     -- object into names, so a slot name or a 'database xid' object is never handed to it.
     LEFT JOIN LATERAL (
-      SELECT CASE WHEN p_kind IN ('sequence', 'foreign key', 'partition')
+      SELECT CASE WHEN p_kind IN ('sequence', 'foreign key', 'partition', 'key')
                   THEN parse_ident(p_object) END AS parts
     ) pi ON true
    -- No statement where the finding does not carry what it needs: a partition with no lower bound has
@@ -1773,11 +2193,17 @@ AS $$
    WHERE CASE p_kind
            WHEN 'partition' THEN p_from_date IS NOT NULL AND p_until_date IS NOT NULL
            WHEN 'locks' THEN false
+           -- 0.9.0: no wider integer type than bigint, and no one statement shrinks a relation.
+           WHEN 'key' THEN coalesce(p_limit_value < 9223372036854775807, false)
+           WHEN 'relation size' THEN false
+           WHEN 'replication slots' THEN p_limit_value IS NOT NULL
+           WHEN 'wal senders' THEN p_limit_value IS NOT NULL
+           WHEN 'prepared transactions' THEN p_limit_value IS NOT NULL
            ELSE true
          END
 $$;
 
-COMMENT ON FUNCTION public.limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric) IS
+COMMENT ON FUNCTION public.limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric, numeric) IS
   'Internal: the tier, statement and cost for ONE finding, on the finding''s own fields, so a kind a '
   'test cannot build inside one transaction can still be pinned with a synthetic row. Not for callers; '
   'REVOKEd from PUBLIC. limit_runway_command() is the finding-shaped wrapper.';
@@ -1808,7 +2234,8 @@ AS $$
            c.tier, c.command, c.note
       FROM f
       CROSS JOIN LATERAL public.limit_runway_command_row(
-                    f.rank_class, f.kind, f.object, f.until_date, f.from_date, f.used_fraction) c
+                    f.rank_class, f.kind, f.object, f.until_date, f.from_date, f.used_fraction,
+                    f.limit_value) c
      -- Belt and braces with the derivation's own guard: no row without a statement.
      WHERE c.command IS NOT NULL
   )
@@ -1824,8 +2251,8 @@ COMMENT ON FUNCTION public.limit_runway_command(numeric) IS
   'whose lower bound the finding does not carry produces no row rather than a placeholder. Intended '
   'for psql: SELECT command FROM limit_runway_command() \gexec. Read-only.';
 
-REVOKE EXECUTE ON FUNCTION public.limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.limit_runway_command_row(integer, text, text, timestamptz, timestamptz, numeric, numeric) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.limit_runway_command(numeric) FROM PUBLIC;
 
-INSERT INTO public.limit_runway_script_install (version) VALUES ('0.8.0');
+INSERT INTO public.limit_runway_script_install (version) VALUES ('0.9.0');
 COMMIT;

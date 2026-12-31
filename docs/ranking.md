@@ -19,12 +19,14 @@ the scenario evidence; `scenarios/check-evidence.sh` checks them.
 2. **A date**, soonest first: projected from a rate (sequences, XIDs, MultiXacts, slots with
    `max_slot_wal_keep_size`), or fixed (password expiry, the last partition's bound). One timeline: a
    password that expires in 3 days sorts before a sequence projected to run out in 30.
-3. **No rate yet**: one sample only. Ordered by the share of the limit already used, and marked, because
+3. **No rate yet**: one sample only, or (0.9.0) samples that span less than `limit_runway.min_span`. Ordered by the share of the limit already used, and marked, because
    "close" without a rate is not a date.
 4. **Peaks or observed pressure** (connections, and on PostgreSQL 19 and later the lock fast-path
    overflow count): ordered by peak use as a share of the limit, after anything with a date. The
    lock observation has no share, so it sorts after the connection peaks and before the not-established
-   rows; its state is `fast-path overflow` and its label is `observed pressure`.
+   rows; its state is `fast-path overflow` and its label is `observed pressure`. Since 0.9.0 the
+   server-wide counts of replication slots, WAL senders and prepared transactions sit here too, with
+   state and label `in use`: a count now against a setting, ordered by the share used.
 5. **Not established** last, but listed: a limit the tool could not read is a gap, not an absence.
 
 The worked case is **s11**: an int2 identity with [6](../scenarios/evidence/s11_two_limits.pg18.txt) of

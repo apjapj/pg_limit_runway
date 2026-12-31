@@ -1,7 +1,7 @@
 # vendored from the internal harness/family.toml; do not edit here.
 # Edit the source there and re-vendor (the internal harness/scripts/vendor-harness.sh).
-# vendored-from: the internal harness@0cf2979
-# vendored-sha256: 192ffd8388817e76506cc9dc0354a51cb47d8e43a6d9493df7bad904ba48548e
+# vendored-from: the internal harness@c879030
+# vendored-sha256: a7d9d879f1c81a4a5be4a93b2dde41e05977196662a0abd21202c7e0b94617d8
 # family.toml: the released extensions of the family, in the order the README family section lists
 # them, and the one question each one answers. family-section.py writes every README's family
 # section from this list, and its --check (run by lint) fails when a README no longer matches it.
@@ -63,3 +63,23 @@ question = "Why is WAL piling up?"
 name = "pg_lag_cause"
 url = "https://github.com/apjapj/pg_lag_cause"
 question = "Why is the standby behind?"
+
+[[extension]]
+name = "pg_upgrade_ready"
+url = "https://github.com/apjapj/pg_upgrade_ready"
+question = "What will break when I upgrade?"
+
+[[extension]]
+name = "pg_privilege_drift"
+url = "https://github.com/apjapj/pg_privilege_drift"
+question = "Who can do more than they should?"
+
+[[extension]]
+name = "pg_connection_cause"
+url = "https://github.com/apjapj/pg_connection_cause"
+question = "Who is using all the connections?"
+
+[[extension]]
+name = "pg_corruption_scope"
+url = "https://github.com/apjapj/pg_corruption_scope"
+question = "What is damaged, and how far does it go?"

@@ -1,0 +1,8 @@
+id=key-not-checked-skipped
+class=coverage
+found=the report-tool review of the 0.9.0 plan, 2026-12-30
+fixed=0.9.0
+test=test/01_limit_runway.sql
+detail=A key with no sequence that cannot be read (no index leads with it, or no grant) must get
+       a not-established row of its own, so a reader can tell "not checked" from "fine". This patch
+       skips the key instead, which test/01's composite-key fixture must catch.

@@ -4,7 +4,8 @@
 
 | Version | Supported | Why |
 |---|---|---|
-| 0.8.0 | **yes** | the current release; connection peaks from a minute sampler, and the idle-slot timeout date on PostgreSQL 18 and later |
+| 0.9.0 | **yes** | the current release; no projected date from less than a day of samples, and keys without a sequence, relation size and server-wide slot, WAL sender and prepared-transaction counts |
+| 0.8.0 | yes, by updating | connection peaks from a minute sampler, and the idle-slot timeout date on PostgreSQL 18 and later |
 | 0.7.3 | yes, by updating | first PGXN release, public-tree cleanup and the optional PostgreSQL 19 lock finding |
 | 0.7.2 | yes, by updating | changes no SQL over 0.7.0 and aligns the control with the tag |
 | 0.6.0 | yes, by updating | adds `limit_runway_unwatched()`, a read-only function |

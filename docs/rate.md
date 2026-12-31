@@ -14,6 +14,21 @@ The slope is taken over the **last 7 days** of samples, with the **last 24 hours
 recent acceleration is visible rather than averaged away. Where the two disagree by more than a factor
 of two, the finding says so instead of picking one.
 
+### A date needs a day of samples (0.9.0)
+
+Two samples are enough for a slope, and not for a date. In 0.8.0 two samples a couple of seconds apart
+gave a projected date, and a fast-moving pair dated a limit "tomorrow", which the alerts ranked as under
+a day. Since 0.9.0 a slope gives a date only when the two samples it is drawn between are at least
+`limit_runway.min_span` apart, default `1 day`; the 24-hour slope is held to the same rule as the 7-day
+one, so with the default it needs a sample about a day old, which an hourly schedule always has. Until
+then the finding is "no rate yet", ranked and alerted by the share of the limit used like any finding
+without a date, and its detail says how much history there is and when the first date can come: the
+oldest sample of the series plus the minimum. `limit_runway_rate()` says `too short` meanwhile and gives
+no date. Every path reads the same rule from `limit_runway_min_span()`: the findings, the view, the
+text, the alerts, the commands' tiers and `limit_runway_rate()`. A projected date carries the time its
+samples span in `rate_span`. A value that is not an interval of zero or more falls back to the default
+and every dated row says so; `0` gives back the 0.8.0 behaviour. Scenario s23 is the case that found it.
+
 ## Per limit: what is sampled, and what the scenarios found
 
 **Sequences and identity columns** (s1 to s4, s12, s13). Sampled: `last_value` and `is_called`, read
