@@ -1,0 +1,12 @@
+ slots now: 6
+
+what pg_limit_runway says
+ [in use] replication slots server: 6 of 10 replication slots in use (max_replication_slots). Then: the replication slot rows show which slots are inactive and could be dropped.
+
+checks
+ PASS one 'replication slots' row for the server: 6 of 10, 60% used, in use (class 4)
+ PASS slots that reserve no WAL have no per-slot rows, so the count is the only row about them
+ PASS the command doubles the setting, and says it needs a restart
+
+expected finding
+ replication slots / server: 6 of 10 in use, class 4, after anything with a date.

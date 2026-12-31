@@ -1,0 +1,20 @@
+--- a/pg_limit_runway--0.9.0.sql
++++ b/pg_limit_runway--0.9.0.sql
+@@ -483,7 +483,7 @@
+       FROM n LEFT JOIN w7 ON true LEFT JOIN w24 ON true
+   )
+   SELECT s.c, k.e, s.mn, r.at, r.pos, r.lim, r.r7, r.r24,
+-         CASE WHEN r.r7  > 0 AND r.sp7  >= m.min_span
++         CASE WHEN r.r7  > 0
+               THEN r.at + (greatest(r.lim - r.pos, 0) / r.r7)  * interval '1 day' END,
+          CASE WHEN r.r24 > 0 AND r.sp24 >= m.min_span
+               THEN r.at + (greatest(r.lim - r.pos, 0) / r.r24) * interval '1 day' END,
+@@ -515,7 +515,7 @@
+     SELECT p.*,
+            -- Too short: the 7-day slope does not span limit_runway.min_span yet, so no date and no
+            -- "not moving" either; the finding goes by the share used until it does.
+-           (p.samples >= 2 AND (p.span_7d IS NULL OR p.span_7d < p.min_span)) AS short,
++           false AS short,
+            -- rate.md: two slopes more than a factor of two apart are both given, not one chosen. Only a
+            -- 24-hour slope that itself spans the minimum can disagree.
+            (p.until_24h IS NOT NULL AND p.rate_7d > 0

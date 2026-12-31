@@ -1,0 +1,85 @@
+# vendored from the internal harness/family.toml; do not edit here.
+# Edit the source there and re-vendor (the internal harness/scripts/vendor-harness.sh).
+# vendored-from: the internal harness@c879030
+# vendored-sha256: a7d9d879f1c81a4a5be4a93b2dde41e05977196662a0abd21202c7e0b94617d8
+# family.toml: the released extensions of the family, in the order the README family section lists
+# them, and the one question each one answers. family-section.py writes every README's family
+# section from this list, and its --check (run by lint) fails when a README no longer matches it.
+#
+# Only released extensions belong here. An extension joins the list in the change that prepares its
+# first public release, never earlier: a name in this file is published in every README that adopts
+# the list afterwards. Every url is the extension's public repository.
+
+[family]
+umbrella = "pg_incident_watch"
+umbrella_url = "https://github.com/apjapj/pg_incident_watch"
+
+[[extension]]
+name = "pg_lock_tree"
+url = "https://github.com/apjapj/pg_lock_tree"
+question = "What is stuck right now?"
+
+[[extension]]
+name = "pg_bloat_cause"
+url = "https://github.com/apjapj/pg_bloat_cause"
+question = "What is keeping dead rows from being cleaned up?"
+
+[[extension]]
+name = "pg_limit_runway"
+url = "https://github.com/apjapj/pg_limit_runway"
+question = "Which hard limit will we hit next, and when?"
+
+[[extension]]
+name = "pg_migration_guard"
+url = "https://github.com/apjapj/pg_migration_guard"
+question = "Will this change lock production?"
+
+[[extension]]
+name = "pg_config_risk"
+url = "https://github.com/apjapj/pg_config_risk"
+question = "Which setting is putting my data at risk?"
+
+[[extension]]
+name = "pg_query_regress"
+url = "https://github.com/apjapj/pg_query_regress"
+question = "What got slower since yesterday?"
+
+[[extension]]
+name = "pg_index_waste"
+url = "https://github.com/apjapj/pg_index_waste"
+question = "Which indexes cost more than they give?"
+
+[[extension]]
+name = "pg_slow_cause"
+url = "https://github.com/apjapj/pg_slow_cause"
+question = "What in this plan is making the query slow?"
+
+[[extension]]
+name = "pg_wal_pressure"
+url = "https://github.com/apjapj/pg_wal_pressure"
+question = "Why is WAL piling up?"
+
+[[extension]]
+name = "pg_lag_cause"
+url = "https://github.com/apjapj/pg_lag_cause"
+question = "Why is the standby behind?"
+
+[[extension]]
+name = "pg_upgrade_ready"
+url = "https://github.com/apjapj/pg_upgrade_ready"
+question = "What will break when I upgrade?"
+
+[[extension]]
+name = "pg_privilege_drift"
+url = "https://github.com/apjapj/pg_privilege_drift"
+question = "Who can do more than they should?"
+
+[[extension]]
+name = "pg_connection_cause"
+url = "https://github.com/apjapj/pg_connection_cause"
+question = "Who is using all the connections?"
+
+[[extension]]
+name = "pg_corruption_scope"
+url = "https://github.com/apjapj/pg_corruption_scope"
+question = "What is damaged, and how far does it go?"

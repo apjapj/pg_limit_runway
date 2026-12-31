@@ -1,0 +1,32 @@
+
+two samples, two seconds apart
+ two seconds back: 5 limit(s) sampled
+ now: 5 limit(s) sampled
+ samples | per_day_7d | span_7d | min_span | no_date
+ 2 | 864000 | 00:00:02 | 1 day | t
+(1 row)
+
+
+what pg_limit_runway says
+ [no rate yet] sequence lr_scen.s23_jobs.id: 280 of 1000 values left (integer, ascending); 2 samples over 00:00:02 so far, and a date needs samples over at least 1 day (limit_runway.min_span): the first date from about <date>, if sampling goes on. Then: the limit is the sequence's MAXVALUE 1000, not the column's integer.
+
+checks
+ PASS the slope so far is 20 calls in 2 seconds, 864000 a day
+ PASS but it spans 2 seconds, under the 1-day minimum, so it gives no date
+ PASS limit_runway_rate() says 'too short' and has no date either
+ PASS finding for lr_scen.s23_jobs.id: no rate yet (class 3)
+ PASS the alert goes by the share used, 72%: urgency 4 (schedule), not 6 (under a day)
+ PASS no rate_span without a date
+
+a third sample, a day before the first
+ laid down at 600 calls used, a day and two seconds back
+
+what pg_limit_runway says
+ [date] sequence lr_scen.s23_jobs.id: 280 of 1000 values left (integer, ascending); at 120 per day, from 3 samples over 1 day, it runs out about <date>. Then: the limit is the sequence's MAXVALUE 1000, not the column's integer; the rate counts calls of nextval(), failed inserts included, so the real date can come sooner: an error band this tool cannot narrow.
+ PASS now the 7-day slope spans a day and 2 seconds: 120 calls, about 120 a day
+ PASS finding for lr_scen.s23_jobs.id: projected (class 2), then %failed inserts included%
+ PASS and the finding carries the span behind its date
+
+expected finding
+ s23_jobs.id: no date from two seconds of samples, ranked by the share used; with a day of history,
+ projected about two and a third days out, with the span behind the date in rate_span.
