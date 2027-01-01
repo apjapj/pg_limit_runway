@@ -46,15 +46,24 @@ images, started with `postgres -c autovacuum_naptime=10s -c log_autovacuum_min_d
 | `s21_idle_slot_timeout` | 0.8.0, PostgreSQL 18 and later: an inactive slot with `idle_replication_slot_timeout = 1h` gets the date `inactive_since` plus an hour; at `1s` it is about to be invalidated, and a `CHECKPOINT` invalidates it with `invalidation_reason` idle_timeout. 14 to 17 have no such setting and keep the disk-bound row | **yes**: 0.7.3 called this slot "not established", with nothing to invalidate it |
 | `s22_connection_peak` | 0.8.0: a role limited to 4 opens three sessions, sampled every minute, which then go; a count now sees 0 of 4, and the finding reports [3](evidence/s22_connection_peak.pg18.txt) of 4 at the peak | **yes**: 0.7.3 counted only the sessions present when it ran |
 | `s23_short_span` | 0.9.0: two samples two seconds apart read as [864000](evidence/s23_short_span.pg18.txt) calls a day; no date until the samples span `limit_runway.min_span` (1 day), the row ranks by the share used and says when its first date can come; with a day of history it is projected, and `rate_span` gives the span | **yes**: 0.8.0 dated this "tomorrow" from two seconds of samples, and alerted on it as under a day |
-| `s24_key_without_sequence` | 0.9.0: an `int4` key the application numbers, at [2000000000](evidence/s24_key_without_sequence.pg18.txt), read through its primary-key index; the second column of a composite key, which no index leads with, is "not checked" with the reason; an `int8` key far from its limit gives no row | **yes**: 0.8.0 only listed these keys as not watched |
+| `s24_key_without_sequence` | 0.9.0: an `int4` key the application numbers, at [2000000000](evidence/s24_key_without_sequence.pg18.txt), read through its primary-key index; an `int8` key far from its limit gives no row. 0.9.1: the later column of a composite key is no finding, and `limit_runway_unwatched()` says it is no counter | **yes**: 0.8.0 only listed these keys as not watched; 0.9.0 gave the composite key's column a "not checked" row |
 | `s25_server_counts` | 0.9.0: six physical slots of the default ten: one `replication slots` / `server` row at [60](evidence/s25_server_counts.pg18.txt)% used, apart from the per-slot rows, and a command that doubles the setting and says it needs a restart | **yes**: 0.8.0 had no server-wide slot count |
+| `s26_hash_keys` | 0.9.1: a `queryid` hash in a composite unique index and a single-column `bigint` key of hashes, both past half the `bigint` maximum: no finding, and `limit_runway_unwatched()` says why for each; a real `int4` counter at [2097001000](evidence/s26_hash_keys.pg18.txt) is still reported | **yes**: 0.9.0 reported both hash keys near their limit from their first rows, and alerted on them |
+| `s27_large_catalog` | 0.9.1: 20,000 tables with an `int4` key, a `text` column (so a TOAST table each), a second index and default lock settings, every reader under a 30 s `statement_timeout`, one key at [2141001000](evidence/s27_large_catalog.pg18.txt) and an identity near its limit: findings, text and the sampler complete, no lock is left, the peak held by the call stays below 400, keys past `limit_runway.key_reads` are one `keys not read` row | **yes**: 0.9.0 failed with "out of shared memory" at a peak of 14,813 locks, losing every kind; the first 0.9.1 build took minutes on the TOAST tables |
+| `s28_lock_table` | 0.10.0: a session holding advisory locks for 60% of the shared lock table, sampled by the minute sampler, then a second filling it until the server refuses: a `peak` row naming the holder, and a new connection refused with "out of shared memory" while it is full | no: new in 0.10.0 |
+| `s29_notify_queue` | 0.10.0: a listener idle in a transaction and 2000 notifications of 8 kB: the queue's share now, the listener named as a candidate holder, and the queue empty once it is gone | no: new in 0.10.0 |
+| `s30_toast_value_estimate` | 0.10.0: 6000 values stored out of line in 18000 chunks: the estimate within 15% of the true count, labelled as an estimate | no: new in 0.10.0 |
+| `s31_columns_with_dropped` | 0.10.0: a table with 100 live columns and 1500 dropped ones: `ADD COLUMN` fails, and the finding is `full`; another at 851 of 1600 is `in use` | no: new in 0.10.0 |
 
-**The evidence is identical across the versions except for two scenarios.** `s10_connection_headroom`
+**The evidence is identical across the versions except for three scenarios.** `s10_connection_headroom`
 differs from 16 on, where `reserved_connections` exists and 14 and 15 hold back
 `superuser_reserved_connections` alone (14 and 15 agree, and 16, 17 and 18 agree);
 `s12_sequence_behind_data` differs from 17, where the behind-the-data lookup shows an `Index Cond`
-(14, 15 and 16 agree, and 17 and 18 agree). Every other scenario's files are byte-identical across
-all six versions, and there are 120 committed files in all: one for each scenario on each of 14,
+(14, 15 and 16 agree, and 17 and 18 agree);
+`s28_lock_table` prints the lock table's size, which each major computes from its own formula and
+19 from a larger default `max_locks_per_transaction` (14, 15 and 16 agree at 7808; 17 has 7872, 18
+8704 and 19 17408). Every other scenario's files are byte-identical across
+all six versions, and there are 186 committed files in all: one for each scenario on each of 14,
 15, 16, 17, 18 and 19.
 **Reproducible**: two consecutive runs on each version gave byte-identical evidence with no masking at
 all, because the scenarios print facts and booleans rather than ids,

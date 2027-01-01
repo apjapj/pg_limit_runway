@@ -1,0 +1,16 @@
+
+the evidence, counted the expensive way (reads the whole TOAST table)
+ chunks: 18000, values: 6000, reltuples: 18000
+
+what pg_limit_runway estimates (limit_runway_toast_values(), what the findings read)
+ about 5727 values from 18000 chunks: chunks from reltuples; values estimated from a sample of 440 chunks, 140 of them the first of a value
+
+checks
+ PASS the chunk count is reltuples after VACUUM
+ PASS the estimate is within 15% of the 6000 values
+ PASS how says the values were estimated from a sample
+ PASS without a sample the values are the chunk count, the most there can be
+ PASS at the default min_used it is no row
+
+expected finding
+ no toast values row for a table this small; the estimate it would carry is within 15% of 6000.

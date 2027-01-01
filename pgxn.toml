@@ -32,6 +32,8 @@ leave_out = [
   "docs/release-0.7.3.md",
   "docs/release-0.8.0.md",
   "docs/release-0.9.0.md",
+  "docs/release-0.9.1.md",
+  "docs/release-0.10.0.md",
   # The replication topology job runs on the internal forge only: its scripts read internal
   # definitions, so they ship in neither the public commit nor the archive.
   "ci/replication-job.sh",

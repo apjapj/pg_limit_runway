@@ -19,7 +19,7 @@ CREATE EXTENSION IF NOT EXISTS pgtap;
 DROP EXTENSION IF EXISTS pg_limit_runway;
 CREATE EXTENSION pg_limit_runway VERSION '0.3.0';
 \o
-SELECT plan(28);
+SELECT plan(34);
 
 -- ---------------------------------------------------------------- before the update
 SELECT hasnt_function('limit_runway_command', ARRAY['numeric'],
@@ -99,9 +99,9 @@ SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'
 \o /dev/null
 DROP VIEW lr_mine;
 \o
-ALTER EXTENSION pg_limit_runway UPDATE;
+ALTER EXTENSION pg_limit_runway UPDATE TO '0.9.0';
 SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'), '0.9.0',
-          'ALTER EXTENSION UPDATE reaches the version the control file declares');
+          'ALTER EXTENSION UPDATE TO ''0.9.0'' reaches 0.9.0');
 SELECT has_column('limit_runway', 'rate_span', 'the recreated view carries rate_span');
 SELECT has_column('limit_runway', 'read_via', 'and read_via');
 SELECT has_column('limit_runway', 'observed_at', 'and observed_at');
@@ -117,6 +117,33 @@ SELECT ok(NOT has_function_privilege('public',
           'the recreated internal Act helper is closed to PUBLIC');
 SELECT ok(pg_get_functiondef('limit_runway_projection(text,text)'::regprocedure) LIKE '%min_span%',
           'the update installs the minimum-span rule in the projection');
+
+-- ---------------------------------------------------------------- 0.9.0 -> 0.9.1
+-- keys() gains not_counter and is recreated; findings() is replaced in place, so its grants stay.
+\o /dev/null
+GRANT EXECUTE ON FUNCTION limit_runway_findings(numeric, interval) TO lr_up;
+\o
+ALTER EXTENSION pg_limit_runway UPDATE;
+SELECT is((SELECT extversion FROM pg_extension WHERE extname = 'pg_limit_runway'), '0.10.0',
+          'ALTER EXTENSION UPDATE reaches the version the control file declares, through 0.9.1');
+SELECT ok(has_function_privilege('lr_up', 'limit_runway_findings(numeric,interval)', 'EXECUTE'),
+          '0.9.1 and 0.10.0 replace findings() in place, so a grant on it survives');
+SELECT ok(pg_get_functiondef('limit_runway_keys(boolean)'::regprocedure) LIKE '%not_counter%'
+          AND pg_get_functiondef('limit_runway_findings(numeric,interval)'::regprocedure) LIKE '%not_counter IS NULL%',
+          'the update installs the not-a-counter rule in keys() and in findings()');
+
+-- ---------------------------------------------------------------- 0.9.1 -> 0.10.0
+-- Three helpers are new; findings(), both samplers and command_row() keep their row types.
+SELECT ok(pg_get_functiondef('limit_runway_findings(numeric,interval)'::regprocedure) LIKE '%limit_runway_lock_table()%'
+          AND pg_get_functiondef('limit_runway_sample_connections(timestamptz)'::regprocedure) LIKE '%''notify queue''%'
+          AND pg_get_functiondef('limit_runway_sample(timestamptz)'::regprocedure) LIKE '%''toast values''%',
+          'the update installs the four new kinds in findings() and both samplers');
+SELECT ok(has_function_privilege('public', 'limit_runway_lock_table()', 'EXECUTE')
+          AND has_function_privilege('public', 'limit_runway_notify_queue()', 'EXECUTE')
+          AND has_function_privilege('public', 'limit_runway_toast_values(regclass,boolean)', 'EXECUTE'),
+          'the three new helpers keep the default EXECUTE, as the other helpers do: findings() calls them with its caller''s rights');
+SELECT ok(NOT has_function_privilege('public', 'limit_runway_sample_connections(timestamptz)', 'EXECUTE'),
+          'the minute sampler stays closed to PUBLIC after the update');
 
 SELECT * FROM finish();
 ROLLBACK;

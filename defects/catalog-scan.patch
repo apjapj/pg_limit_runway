@@ -1,0 +1,13 @@
+--- a/pg_limit_runway--0.10.0.sql
++++ b/pg_limit_runway--0.10.0.sql
+@@ -1799,7 +1799,9 @@
+   -- is passed over.
+   relmax := (4294967295::numeric) * bs;
+   FOR r IN
+-    SELECT c.oid, n.nspname, c.relname, c.relkind
++    SELECT c.oid, n.nspname, c.relname, c.relkind,
++           (SELECT format('%I.%I', tn.nspname, t.relname) FROM pg_class t JOIN pg_namespace tn ON tn.oid = t.relnamespace
++             WHERE t.reltoastrelid = c.oid) AS toast_of
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind IN ('r', 'm', 't', 'i')
+        AND c.relpersistence <> 't'

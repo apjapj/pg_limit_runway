@@ -161,6 +161,23 @@ reader without `SELECT` on the history, the row is the count now, "current, not 
 Measured by scenario s22: three sessions for a role limited to 4, gone before the finding is read,
 reported as [3](../scenarios/evidence/s22_connection_peak.pg18.txt) of 4 at the peak and 0 now.
 
+## The lock table and the NOTIFY queue (0.10.0)
+
+Both are peaks for the same reason connections are: they fill and drain within minutes, and an hourly
+sample would miss the moment. A full lock table also refuses every new connection, measured on 14 to
+19, so a check started at that moment cannot run at all; only a sample taken on the way up shows it.
+`limit_runway_sample_connections()` therefore records both, every minute, by the connection rule (a new
+high in the clock hour, the first of the hour, or a changed limit), as kinds `lock table` and `notify
+queue` with object `server`, epoch 0. A quiet hour adds two rows. Neither needs `pg_read_all_stats`.
+The findings read the highest row over `limit_runway.peak_window`, and the higher of that and now.
+
+## Keys that are no counter (0.9.1)
+
+`limit_runway_sample()` no longer records a key that `limit_runway_keys()` marks `not_counter`: a column
+that is a later column of a composite key, or a key column whose values are spread like a hash.
+Positions recorded for such a key under 0.9.0 stay in the table until `limit_runway_prune()` ages them
+out; `limit_runway_findings()` no longer reads them, because it no longer reports the key.
+
 ## Keys, relation sizes and the minimum span (0.9.0)
 
 `limit_runway_sample()` records two more kinds from the same threshold as sequences

@@ -1,0 +1,10 @@
+id=catalog-scan
+class=performance
+found=the daily check's busy-catalog target (20 schemas x 1,000 tables, never analyzed, pgbench running), 2026-12-31
+fixed=0.9.1
+test=test/13_catalog_cost.sql
+detail=0.9.1's first build looked up the owner of each never-analyzed TOAST table and the table of
+       each index inside the relation-size query, for every candidate. pg_class has no index on
+       reltoastrelid, so each lookup read all of pg_class: 40,000 candidates times 120,000 rows, and
+       limit_runway_findings() outran the check's 30 s statement_timeout. test/13 counts the pg_class
+       rows read by sequential scan; this patch puts the lookups back and must make it fail.

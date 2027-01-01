@@ -1,5 +1,148 @@
 # pg_limit_runway changelog
 
+## 0.10.0 (2026-12-31)
+
+0.9.1 was not released on its own: its fixes (below) ship in this release, and a server on the
+published 0.9.0 updates straight to 0.10.0 (`ALTER EXTENSION pg_limit_runway UPDATE`, which runs the
+0.9.0 -> 0.9.1 and 0.9.1 -> 0.10.0 scripts in turn). Four more hard limits, each measured on
+PostgreSQL 14 to 19 before it was written, a time budget for slow servers, and a fixed order. The
+0.9.1 -> 0.10.0 step adds four open helpers and replaces `limit_runway_keys()`,
+`limit_runway_findings()`, `limit_runway_text()`, both samplers, `limit_runway_command_row()` and the
+view in place, so every grant stays. No table or row type changes.
+
+- **`lock table`**, object `server`: the shared lock table. Full, any session that needs one more lock
+  fails with "out of shared memory", and so does every new connection, so nothing can check it at
+  that moment. `limit_runway_sample_connections()` records it every minute and the finding is the peak
+  over `limit_runway.peak_window`, as for connections, naming the process that holds the most. The
+  size follows each major's formula; 14 to 18 can grow past it into spare shared memory (class 1
+  "past its size"), 19 cannot ("full"). The command doubles `max_locks_per_transaction`. Scenario s28.
+- **`notify queue`**, object `server`: the `NOTIFY` queue, full at which every transaction that sent a
+  `NOTIFY` fails at `COMMIT`. A peak, the same way. It names a listener blocked writing to a client
+  that does not read as the holder, and sessions idle in a transaction as candidates; no view shows
+  which sessions listen. No command. Scenario s29.
+- **`toast values`**, object the table: an estimate of the values stored out of line against the
+  4,294,950,912 IDs a TOAST table can hold, from its `reltuples` and a sample of 100 blocks (ten runs of ten) where
+  the role may read it, or the chunk count, the most there can be. `read_via` starts with `estimate:`
+  and says which. Sampled hourly from the usual threshold for a date. No command. Scenario s30.
+- **`columns`**, object the table: attribute numbers used against 1600, dropped columns included, from
+  `pg_class.relnatts`. Catalog only. No command. Scenario s31.
+
+None of the four takes a lock on a table except the TOAST sample, which takes `ACCESS SHARE` on the
+TOAST table under the 1-second lock timeout and gives it back at once.
+
+**A time budget.** On a busy server with 20,000 tables, slow disks during checkpoints made 2 of 18
+daily checks outrun their 30 s `statement_timeout`, and the timeout cancelled the whole answer. The
+optional per-relation reads (file sizes, behind-the-data reads, key reads and TOAST samples) now stop
+at `limit_runway.time_budget`, an interval, default 20 s, or two thirds of `statement_timeout` where
+that is less, counted from the start of the statement. What was left is one `not established` row per
+kind (`relations not sized`, `sequences not read against their data`, `keys not read`, `TOAST tables
+not sampled`), naming the setting; sequence limits, wraparound, connections and the server-wide
+counts are never skipped. A value that is not an interval falls back to 20 s and is named. New helper
+`limit_runway_time_budget()`. Test 15, defect `time-budget-ignored`.
+
+**The same findings always come in the same order.** The view and `limit_runway_text()` ordered by
+class, date, share used and object, so two rows with the same object (a database's XID and MultiXact
+ages, or the server's lock table and NOTIFY queue) came in whatever order the plan gave, and on PG 19
+`limit_runway_text()` returned its rows in another order after a major upgrade. Kind and then detail
+now break the last ties.
+
+## 0.9.1 (not released on its own: ships in 0.10.0)
+
+Two faults in 0.9.0's key check: a failure on large catalogs and a false alarm. The 0.9.0 -> 0.9.1
+update recreates only the helper
+`limit_runway_keys()`; `limit_runway_findings()`, `limit_runway_unwatched()` and `limit_runway_sample()`
+are replaced in place and keep their grants.
+
+**Keys that are no counter are no longer findings.** 0.9.0 read every integer column of a primary key
+or unique index with no sequence as a counter the application numbers, and reported it once its
+highest value passed half its type's maximum. A daily check on PostgreSQL 18 with the family installed
+found `query_regress_history.queryid` reported near the `bigint` limit, and alerted on at level 4: a
+pg_stat_statements `queryid` is a hash, so its highest value sits anywhere in the range from the first
+rows. Two kinds of key column are now not read as counters:
+
+- a later column of a composite key (here `queryid` in `(sampled_at, dbid, queryid, toplevel)`, or `id`
+  in `(tenant_id, id)`): the key is the combination, so the column need not rise at all. This also drops
+  0.9.0's `not checked` rows for such columns, which no index leads with. An id numbered this way is
+  not watched, and `limit_runway_unwatched()` says so.
+- a key column whose values are spread like a hash, random or time-based number: the three gaps between
+  its four highest distinct values all exceed 10 and are not all equal, and the table holds under one
+  row per thousand values between its lowest and highest (or has never been counted). Here
+  `queryid` leading `(queryid, toplevel)`. Each value is one index descent, so a leading column that
+  repeats costs no more than a unique one.
+
+The leading column of a composite key is still read, so a partitioned table's application-numbered
+`id` in `(id, created_at)`, which must include the partition key, is still dated.
+
+Neither is a finding or sampled; `limit_runway_unwatched()` lists each with the reason, so it is not
+silently passed over. A counter, however close to its limit, is still reported: its highest values lie
+close together, or step evenly, or its rows fill much of its range; one imported row far above the rest
+leaves gaps of 1 below it and still counts. `limit_runway_keys()` gains a column, `not_counter`, with
+the reason. `int4` keys were affected the same way and are covered by the same rules. Known limit: a
+key with fewer than four distinct values cannot be told apart and is still read as a counter.
+Scenario s26; defects `composite-key-counted` and `hash-key-counted`.
+
+**A large catalog no longer makes the whole answer fail.** 0.9.0 read every key in one transaction and
+kept each table's lock to its end. On a server with 20,000 tables and the default
+`max_locks_per_transaction` (64), `limit_runway_findings()` and `limit_runway_text()` failed with "out of
+shared memory" at a peak of 14,813 locks held by the one call (PostgreSQL 18), so every kind was lost,
+wraparound and sequences included, and other sessions could find the lock table full meanwhile. Now:
+
+- each read runs in a block rolled back once its values are in hand, so its locks go at once. The key,
+  sequence, behind-the-data, DEFAULT-partition and relation-size readers all do this, in
+  `limit_runway_findings()` and `limit_runway_sample()`.
+- the partition check and the check for a `nextval()` DEFAULT deparsed each bound or DEFAULT with
+  `pg_get_expr(expr, relation)`, which opens that relation and keeps its lock to the end of the call: one
+  lock per partition, or per table with a DEFAULT. They now deparse with no relation, as neither names a
+  column (a generated column's expression is skipped).
+- the same 20,000 tables plus a table of 2,000 partitions: the call answers with a peak of 49 locks, none
+  of them on a user table between reads.
+- a key whose one read would lock more relations at once than a tenth of the server's lock table (at
+  least `max_locks_per_transaction`), counting a partitioned table's partitions and every index, is not
+  read, and is a `not checked` row with the count (the 2,000-partition table above: 4,002 relations
+  against a budget of 640).
+- at most `limit_runway.key_reads` keys (default 1000) are read per call, riskiest first: keys already
+  sampled, then `int2`, `int4`, `int8`, the tables with most rows first. The rest are one
+  not-established row, `keys not read`, with how many and the setting, not one row each;
+  `limit_runway_unwatched()` lists them by name.
+- should the key reads fail anyway (the lock table filled by other sessions), that is one
+  not-established row, and every other kind is still reported.
+
+Scenario s27 (20,000 tables, peak locks measured from a second session); test 12; defect `locks-kept`.
+
+**A large catalog no longer takes minutes.** The first 0.9.1 build passed the lock check above, but on
+the daily check's busy catalog (20 schemas of 1,000 tables, each with a `text` column, a primary key
+and a second index, never analyzed, pgbench running; 120,000 `pg_class` rows) `limit_runway_findings()`
+and `limit_runway_text()` were cancelled by the check's 30 s `statement_timeout`. Measured on PostgreSQL
+17: findings 453 s, text 380 s, notify 349 s, command 348 s. The relation-size reader looked up, for
+every candidate, the table a TOAST table belongs to; `pg_class` has no index on `reltoastrelid`, so each
+lookup read all of `pg_class`, and every never-analyzed table and its TOAST table is a candidate: 40,000
+lookups of 120,000 rows. The owner of a TOAST table and the table of an index are now looked up only
+for a relation that is reported. Two smaller costs on the same catalog: the behind-the-data read of each
+sequence is one statement instead of two, and the key reader applies its filters before it walks
+partitions and deparses DEFAULTs. That gave findings 21 s under load, still too close to 30 s on a
+slower server, so the rest of the time was cut too:
+
+- file sizes are read in batches, one statement for up to a quarter of the lock budget (500 at most),
+  rolled back once read so the locks go, through a new internal helper,
+  `limit_runway_relation_sizes(oid[])`. So are the sequences' `last_value` and `is_called`.
+- a never-analyzed TOAST table whose table is 0 bytes is not read: with no rows nothing points into it.
+- whether a sequence is behind its data is not read for a never-analyzed table of 0 bytes, and is read
+  for at most `limit_runway.data_reads` sequences per call (default 5000). The rest are one
+  not-established row, `sequences not read against their data`; their own limits are reported as usual.
+- the key reader keeps key columns as numbers until the end and filters before it deparses a DEFAULT,
+  where the planner had deparsed every serial column's DEFAULT first.
+- JIT is off in the functions that read the catalog: its compile of their large catalog queries took
+  0.6 s each, longer than running them.
+
+The same catalog on PostgreSQL 17 with pgbench running, on a 4-core host already at load 8: findings,
+text, notify, command and sample 7 to 9 s each, the lock peak 179; findings about 4 s with no load
+of our own. A relation near 2^32 blocks is still found: every relation whose `relpages` reach 1% of the
+limit, or that has never been vacuumed or analyzed, is still measured, except a TOAST table of an empty
+table. Scenario s27 now gives its 20,000 tables a `text` column and a second index and
+runs every reader under a 30 s `statement_timeout`; it had no TOAST tables and no time limit, which is
+why it passed. Test 13 counts the `pg_class` rows each reader scans, which wall time on a shared runner
+cannot show reliably; defect `catalog-scan`.
+
 ## 0.9.0 (2026-12-31)
 
 No date from too little history, and four new kinds of limit. The 0.8.0 -> 0.9.0 update drops and

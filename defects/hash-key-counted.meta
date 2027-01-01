@@ -1,0 +1,8 @@
+id=hash-key-counted
+class=logic
+found=the 0.9.1 fix's review of the same daily-check finding, 2026-12-31
+fixed=0.9.1
+test=test/11_not_counter_keys.sql
+detail=A single-column key filled with hashes or random numbers has a highest value near its type's
+       maximum from its first rows, and is no counter. test/11 builds bigint hash keys, analyzed and
+       not, and an int4 random key; this patch turns the spread rule off and must make it fail.

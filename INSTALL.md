@@ -96,6 +96,18 @@ and restore would lose it. A view or function of yours that depends on `limit_ru
 update, recreate it. `limit_runway_rate()`, `limit_runway_unwatched()`, `limit_runway_sample()` and
 `limit_runway_command()` keep their row types and their grants.
 
+From 0.9.0: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.9.1';`. Only the open helper
+`limit_runway_keys()` is dropped and recreated (it gains the column `not_counter`); it comes back with
+the default `EXECUTE`, and the update prints a `WARNING` if you had changed that. `limit_runway_findings()`,
+`limit_runway_unwatched()` and `limit_runway_sample()` are replaced in place and keep every grant. History
+rows already recorded for a key that is now no counter stay until `limit_runway_prune()` ages them out;
+nothing reads them.
+
+From 0.9.1: `ALTER EXTENSION pg_limit_runway UPDATE TO '0.10.0';`. Three open helpers are new
+(`limit_runway_lock_table()`, `limit_runway_notify_queue()` and `limit_runway_toast_values()`);
+`limit_runway_findings()`, `limit_runway_sample()`, `limit_runway_sample_connections()` and
+`limit_runway_command_row()` are replaced in place and keep every grant. No table changes.
+
 ## Sampling, for dates (0.2)
 
 A projected date needs samples. Schedule the sampler hourly, as a role with the grants in the next
@@ -120,13 +132,43 @@ come. Set it per database or per role like any custom setting, for example
 `ALTER DATABASE app SET limit_runway.min_span = '3 days';`. A longer minimum gives fewer false dates
 and later warnings; `0` gives back the 0.8.0 behaviour of a date from any two samples.
 
+### How many keys one call reads (0.9.1)
+
+Each key is read through its index and its locks are given back at once, but on a server with many
+thousands of tables one call still reads only `limit_runway.key_reads` keys, default `1000`, riskiest
+first: keys already sampled, then `int2`, `int4` and `int8` keys, the tables with most rows first. The
+rest are one not-established finding, `keys not read`, and `limit_runway_unwatched()` names them. To
+read them all, raise it per database or role, for example
+`ALTER DATABASE app SET limit_runway.key_reads = 25000;`; each key costs a few index lookups. A
+partitioned key whose one read would lock more relations than a tenth of the lock table is not read
+whatever the setting, and its finding says how many.
+
+Whether a sequence is behind its data (its next value already taken) is one more index read per
+sequence. A table that has never been vacuumed or analyzed and whose file is empty costs no read, and one call reads at most
+`limit_runway.data_reads` of the rest, default `5000`, about 2 s on a busy server. The sequences past it
+are still reported against their own limits; whether they are behind their data is one not-established
+finding, `sequences not read against their data`. Raise it the same way to read them all.
+
+Since 0.10.0 those optional per-relation reads (file sizes, behind-the-data reads, key reads and TOAST
+samples) also stop at `limit_runway.time_budget`, an interval, default `20s`, counted from the start of
+the statement, or at two thirds of `statement_timeout` where that is less, so a slow server returns
+its answer before the timeout cancels all of it. What was left is one not-established finding per
+kind: `relations not sized`, `sequences not read against their data`, `keys not read` and `TOAST
+tables not sampled`. Sequence limits, wraparound, connections and the server-wide counts are always
+read. `SELECT * FROM limit_runway_time_budget();` shows the budget in force.
+
 ### Connection peaks (0.8.0)
 
 Connection headroom is a peak, and an hourly sample misses a five-minute storm, so connections have
 their own light sampler, meant to run every minute. It reads `pg_stat_activity` and the connection
 limits, nothing else, and writes a row only for a new high in the clock hour, the first sample of the
 hour, or a changed limit. It needs `pg_read_all_stats` (which `pg_monitor` includes); without it, it
-records nothing and returns `not_established = 1`.
+records no connection count and returns `not_established = 1` on its `connections` row.
+
+Since 0.10.0 the same call records the shared lock table and the `NOTIFY` queue, by the same rule, as
+kinds `lock table` and `notify queue`, and returns one row per kind. Neither needs a grant: `pg_locks`
+and `pg_notification_queue_usage()` are readable by any role. A full lock table refuses every new
+connection, so the minute sample taken before it filled is the only reading there can be.
 
 ```sql
 GRANT EXECUTE ON FUNCTION limit_runway_sample_connections(timestamptz) TO sampler;
@@ -194,10 +236,14 @@ What each one is for, and what the role gets without it:
 | `SELECT` on sequences | reading a sequence's position (its `last_value` and `is_called`) needs it | one row naming the sequences it cannot read, "not established" |
 | `SELECT` on tables, and `USAGE` on their schema | whether a sequence is behind its data is read from the column's index, and whether a DEFAULT partition holds rows from the partition: both are reads of the table | one row naming those columns, and a note on the partition, "not established" |
 | `SELECT` on a key column the application numbers (0.9.0) | its highest value is read through the btree index that leads with it | a "not established" row for that key, naming the table |
+| `pg_read_all_stats` again (0.10.0) | to name which session holds the `NOTIFY` queue back | the queue row carries an unknown saying the holder is not established |
+| superuser or `pg_read_all_data` (0.10.0) | to sample a TOAST table for the value estimate: it needs `SELECT` on the TOAST table and `USAGE` on `pg_toast`, which the table's owner does not have (measured on 14 to 19) | the estimate is the chunk count, the most there can be, and `read_via` says so |
 | superuser, or `EXECUTE ON FUNCTION pg_ls_dir(text)` | to count MultiXact member segment files | member space "not established". With it, still "not established" in 0.1, which counts the files but does not compute the limit, so the grant is not worth making for 0.1 |
 
-**Five helpers are open.** `limit_runway_sequences()`, `limit_runway_projection()`,
-`limit_runway_project()`, and since 0.9.0 `limit_runway_keys()` and `limit_runway_min_span()`, keep the
+**Ten helpers are open.** `limit_runway_sequences()`, `limit_runway_projection()`,
+`limit_runway_project()`, since 0.9.0 `limit_runway_keys()` and `limit_runway_min_span()`, since 0.9.1
+`limit_runway_relation_sizes()`, and since 0.10.0 `limit_runway_lock_table()`,
+`limit_runway_notify_queue()`, `limit_runway_toast_values()` and `limit_runway_time_budget()`, keep the
 default `EXECUTE` for `PUBLIC`: `limit_runway_findings()` calls them
 with its caller's rights, so a role granted the readers must be able to call them, and an update from
 0.1 must not take that away. They show nothing beyond the caller's own privileges: a sequence it cannot

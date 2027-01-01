@@ -1,0 +1,16 @@
+
+the evidence
+ pg_notification_queue_usage() > 0.001: t
+
+what pg_limit_runway says, at min_used 0.001
+ notify queue server: current, not a peak, 1048576 pages
+
+checks
+ PASS one 'notify queue' row for the server, the share now, class 4
+ PASS the then names the session idle in a transaction as a candidate holder
+ PASS and points at the server log's WARNING for the exact process
+ PASS no command: no one statement empties the queue
+ PASS once the listener is gone the queue empties, and the row goes at the default min_used
+
+expected finding
+ notify queue / server: the share now, class 4, naming lr_scen_s29_idle as the candidate that holds it.

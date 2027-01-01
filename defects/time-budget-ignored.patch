@@ -1,0 +1,11 @@
+--- a/pg_limit_runway--0.10.0.sql
++++ b/pg_limit_runway--0.10.0.sql
+@@ -964,7 +964,7 @@
+   IF st > interval '0' AND st * 2 / 3 < budget THEN
+     budget := st * 2 / 3;
+   END IF;
+-  deadline := statement_timestamp() + budget;
++  deadline := 'infinity';
+ END
+ $fn$;
+ 

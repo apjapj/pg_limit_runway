@@ -4,7 +4,9 @@
 
 | Version | Supported | Why |
 |---|---|---|
-| 0.9.0 | **yes** | the current release; no projected date from less than a day of samples, and keys without a sequence, relation size and server-wide slot, WAL sender and prepared-transaction counts |
+| 0.10.0 | **yes** | current release, 2026-12-31: the shared lock table, the `NOTIFY` queue, TOAST value IDs and the 1600-column limit, a time budget for slow servers, and the 0.9.1 fixes |
+| 0.9.1 | not released on its own; its fixes ship in 0.10.0 | no "out of shared memory" on servers with many thousands of tables, and key columns that are no counter, such as a hash in a composite key, are no longer reported near their limit |
+| 0.9.0 | yes, by updating | no projected date from less than a day of samples, and keys without a sequence, relation size and server-wide slot, WAL sender and prepared-transaction counts |
 | 0.8.0 | yes, by updating | connection peaks from a minute sampler, and the idle-slot timeout date on PostgreSQL 18 and later |
 | 0.7.3 | yes, by updating | first PGXN release, public-tree cleanup and the optional PostgreSQL 19 lock finding |
 | 0.7.2 | yes, by updating | changes no SQL over 0.7.0 and aligns the control with the tag |

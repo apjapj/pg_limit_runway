@@ -8,7 +8,7 @@
 ![Terminal output of pg_limit_runway 0.9.0 on PostgreSQL 18: a sequence at 93% of the integer limit with a run-out date from two days of samples, a key the application numbers at 99.7% with no date, a partitioned table whose last partition ends on a known date, and the ALTER TABLE ... TYPE bigint fix for the key with its cost.](https://github.com/apjapj/pg_incident_watch/raw/main/images/pg_limit_runway.png)
 
 Part of [pg_incident_watch](https://github.com/apjapj/pg_incident_watch). Pure SQL, `CREATE EXTENSION pg_limit_runway`, no
-restart, no `shared_preload_libraries`. Status: **0.9.0**, with history, projected
+restart, no `shared_preload_libraries`. Status: **0.10.0** (unreleased), with history, projected
 dates (from at least a day of samples, by default), alerting and the statements to act on them, tested on PostgreSQL 14 to 19, where 19.0 is the
 newest PostgreSQL major (`19.0`). Connection headroom is the peak over the last 7 days once the
 minute sampler runs. On PostgreSQL 18 and later an idle slot gets the date
@@ -97,9 +97,13 @@ limit and reports when each will be reached, soonest first.
 | **Connection headroom** | New connections are refused | `max_connections`, `superuser_reserved_connections`, `reserved_connections` (PG 16+), per-role `rolconnlimit`, per-database `datconnlimit`, `pg_stat_activity`; reported as the peak over the last 7 days once `limit_runway_sample_connections()` runs every minute |
 | **Lock-table fast-path overflow (PostgreSQL 19+)** | Relation locks that do not fit the per-backend fast-path slots spill into the shared lock table, where many locks can exhaust it | `pg_stat_lock.fastpath_exceeded`, `waits`, `wait_time` and `max_locks_per_transaction`; the view exists only on 19 and later, so 14 to 18 produce no lock finding |
 | **Role passwords about to expire** | Logins fail | `pg_roles.rolvaliduntil` |
-| **Integer keys the application numbers** (0.9.0) | The next higher key does not fit the column | Primary-key and unique `int2`/`int4`/`int8` columns with no sequence: the highest value, read through the end of a valid btree index that leads with the column (one leaf page, never a table scan). A key with no such index, or that the role cannot read, gets its own "not established" row saying so |
+| **Integer keys the application numbers** (0.9.0) | The next higher key does not fit the column | Primary-key and unique `int2`/`int4`/`int8` columns with no sequence: the highest value, read through the end of a valid btree index that leads with the column (one leaf page, never a table scan). A key with no such index, or that the role cannot read, gets its own "not established" row saying so. Since 0.9.1 a later column of a composite key, or a column whose values are spread like a hash or random number, is no counter and no finding; the leading column of a composite key, such as a partitioned table's `(id, created_at)`, is still read |
 | **Relation size** (0.9.0) | A table, index, materialized view or TOAST table cannot pass 2^32 - 1 blocks (32 TB at 8 kB); each partition is its own relation | `pg_relation_size(oid, 'main')`, called only where `pg_class.relpages` reaches 1% of the limit or the relation was never vacuumed or analyzed |
 | **Replication slots, WAL senders, prepared transactions** (0.9.0) | A new slot, standby, base backup or `PREPARE TRANSACTION` is refused | Counts from `pg_replication_slots`, `pg_stat_get_wal_senders()` and `pg_prepared_xacts` against `max_replication_slots`, `max_wal_senders` and `max_prepared_transactions` (no row when a setting is 0) |
+| **The shared lock table** (0.10.0) | Any session that needs one more lock fails with "out of shared memory", and so does every new connection | `pg_locks` rows that are not fast-path (locked objects, and holders over two), against `max_locks_per_transaction` x (MaxBackends + `max_prepared_transactions`), MaxBackends by each major's formula. PostgreSQL 14 to 18 let the table grow into spare shared memory (measured failing at about 1.7 times its size at default settings); 19 does not. Reported as the peak over 7 days once `limit_runway_sample_connections()` runs every minute, because nothing can connect while it is full. Names the process holding the most |
+| **The `NOTIFY` queue** (0.10.0) | Every transaction that sent a `NOTIFY` fails at `COMMIT` | `pg_notification_queue_usage()` against `max_notify_queue_pages` (17 and later) or the fixed 1048576 pages before; the peak, as for the lock table. Names a listener blocked writing to a client that does not read, and, as candidates, sessions idle in a transaction; the server log's `WARNING` names the exact process |
+| **TOAST value IDs** (0.10.0) | A table cannot store another value out of line once its TOAST table holds about 4 billion; inserts slow down well before | An estimate, never a count: the TOAST table's `reltuples` (chunks) times the share of chunks that start a value in a sample of 100 blocks (ten runs of ten, by TID range: `TABLESAMPLE` is refused on a TOAST table), where the role can read the TOAST table (INSTALL.md says who can); otherwise the chunk count, the most there can be. `read_via` says which |
+| **Columns** (0.10.0) | `ALTER TABLE ... ADD COLUMN` fails at 1600 columns | `pg_class.relnatts`, which counts dropped columns: they keep their numbers through `VACUUM FULL`, so a table altered often fills while it looks small |
 
 ### What it does not watch
 
@@ -107,10 +111,24 @@ Stated here so a gap is not mistaken for a pass. None of these produces a findin
 nothing at all; the one exception is the MultiXact member-space figure, which produces a "not
 established" row that names what was hidden.
 
-- **Keys with no sequence and no index that leads with them** (for example the second column of a
-  composite key). Reading their highest value would be a table scan. Since 0.9.0 every other key with
-  no sequence is read through its index; these get a "not established" finding each, and are listed
-  by `limit_runway_unwatched()` with the reason, rather than silently skipped.
+- **Keys with no sequence and no valid index that leads with them.** Reading their highest value would
+  be a table scan. Since 0.9.0 every other key with no sequence is read through its index; these get a
+  "not established" finding each, and are listed by `limit_runway_unwatched()` with the reason, rather
+  than silently skipped.
+- **Key columns that are no counter** (0.9.1): a later column of a composite key, such as `id` in
+  `(tenant_id, id)`, and a key column whose values are spread like a hash, random or time-based number.
+  Their highest value says nothing about running out, so an id numbered per tenant like this is not
+  watched. `limit_runway_unwatched()` lists each with the reason.
+- **Keys past `limit_runway.key_reads`** (0.9.1): at most 1000 keys numbered by the application are
+  read per call, riskiest first, so a server with 20,000 tables never runs out of lock slots. The rest
+  are one `keys not read` finding and are named by `limit_runway_unwatched()`; INSTALL says how to
+  read more.
+- **Behind-the-data reads past `limit_runway.data_reads`** (0.9.1): whether a sequence's next value
+  is already taken is read for at most 5000 sequences per call (an empty, never-analyzed table needs no read). The
+  rest are one `sequences not read against their data` finding.
+- **Reads past `limit_runway.time_budget`** (0.10.0): the optional per-relation reads (file sizes,
+  behind-the-data reads, key reads, TOAST samples) stop after 20 s, or two thirds of
+  `statement_timeout` where that is less; what was left is one not-established finding per kind.
 - **Non-time partition keys.** A partitioned table whose key is not a time range is skipped rather
   than guessed at.
 - **Disk space.** Not readable from SQL without file access, so it is out of scope.
@@ -119,8 +137,12 @@ established" row that names what was hidden.
   (see [INSTALL.md](INSTALL.md)).
 - **A fan-out across databases.** Sequences and partitions are per database; install the extension
   in each database you want covered.
-- **Lock-table pressure before PostgreSQL 19.** `pg_stat_lock` does not exist before 19; on 14 to 18
-  no lock-wait or fast-path counter is read and the rest of the findings are unchanged.
+- **Lock fast-path overflow before PostgreSQL 19.** `pg_stat_lock` does not exist before 19; on 14 to
+  18 no lock-wait or fast-path counter is read. The shared lock table itself is watched on every
+  version since 0.10.0.
+- **Which session listens.** No view shows it, so a `NOTIFY` queue row names a session idle in a
+  transaction as a candidate only; the server log's `WARNING` names the process furthest behind.
+- **An exact TOAST value count.** It would read the whole TOAST table, so the figure is an estimate.
 
 ### What a finding looks like
 

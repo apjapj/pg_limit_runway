@@ -1,0 +1,14 @@
+--- a/pg_limit_runway--0.10.0.sql
++++ b/pg_limit_runway--0.10.0.sql
+@@ -559,10 +559,9 @@
+         END LOOP;
+         EXECUTE format('SELECT %I::numeric FROM %I.%I WHERE %I IS NOT NULL ORDER BY %I LIMIT 1',
+                        r.col, r.nspname, r.relname, r.col, r.col) INTO lowest;
+-        RAISE SQLSTATE 'LR901';   -- roll this block back, so its locks go now; the values read stay
+-      EXCEPTION WHEN SQLSTATE 'LR901' THEN
+         max_value := top[1];
+         read_at := clock_timestamp();
++      EXCEPTION
+                 WHEN lock_not_available THEN
+         reason := format('%I.%I is locked', r.nspname, r.relname);
+                 WHEN out_of_memory THEN

@@ -10,14 +10,14 @@ psql_q -c "CREATE ROLE lr_scen_peak LOGIN PASSWORD 'test' CONNECTION LIMIT 4" >/
 export PGPASSWORD=test
 
 say "before the storm: the sampler records the quiet minute"
-note "sampled: $(val "SELECT sampled FROM limit_runway_sample_connections()")"
+note "sampled: $(val "SELECT sampled FROM limit_runway_sample_connections() WHERE kind = 'connections'")"
 
 say "the storm: three sessions for lr_scen_peak"
 start_session p1 "SELECT 1;" "-U lr_scen_peak"
 start_session p2 "SELECT 1;" "-U lr_scen_peak"
 start_session p3 "SELECT 1;" "-U lr_scen_peak"
 wait_for "(SELECT count(*) = 3 FROM pg_stat_activity WHERE usename = 'lr_scen_peak')" 20 "the three sessions"
-note "the minute's sample: $(val "SELECT sampled > 0 FROM limit_runway_sample_connections()") (something written)"
+note "the minute's sample: $(val "SELECT sampled > 0 FROM limit_runway_sample_connections() WHERE kind = 'connections'") (something written)"
 before=$(val "SELECT count(*) FROM limit_runway_history WHERE kind = 'connections' AND object = 'role lr_scen_peak'")
 val "SELECT sampled FROM limit_runway_sample_connections()" >/dev/null
 note "the same hour again, nothing higher: $before row(s) for the role before, $(val "SELECT count(*) FROM limit_runway_history WHERE kind = 'connections' AND object = 'role lr_scen_peak'") after"
